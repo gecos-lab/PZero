@@ -689,7 +689,7 @@ class Ui_ProjectWindow(object):
             QCoreApplication.translate("ProjectWindow", "Calculate Plunge/Trend", None)
         )
         self.actionTransformSelectedCRS.setText(
-            QCoreApplication.translate("ProjectWindow", "Transform Entities CRS", None)
+            QCoreApplication.translate("ProjectWindow", "Transform Project CRS", None)
         )
         self.actionListCRS.setText(
             QCoreApplication.translate("ProjectWindow", "List CRS", None)

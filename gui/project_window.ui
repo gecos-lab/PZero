@@ -685,7 +685,7 @@
   </action>
   <action name="actionTransformSelectedCRS">
    <property name="text">
-    <string>Transform Entities CRS</string>
+    <string>Transform Project CRS</string>
    </property>
   </action>
   <action name="actionListCRS">

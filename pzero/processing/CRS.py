@@ -155,3 +155,55 @@ def CRS_transform_selected(self):
                     from_CRS=from_CRS,
                     to_CRS=to_CRS,
                 )
+
+
+@freeze_gui_onoff
+def CRS_transform_project(self):
+    """Transform all project coordinates from the current project CRS."""
+    from_CRS = getattr(self, "project_crs_epsg", "no_epsg")
+    if from_CRS not in EPSG_dict:
+        self.print_terminal("Set a valid project CRS before transforming the project.")
+        return
+    selected = general_input_dialog(
+        title="Transform Project CRS",
+        input_dict={"to_CRS": ["To CRS", EPSG_dict.keys(), "QComboBox"]},
+    )
+    if selected is None:
+        return
+    to_CRS = selected["to_CRS"]
+    if to_CRS == from_CRS:
+        return
+    transformer = Transformer.from_crs(from_CRS, to_CRS, always_xy=True)
+    collections = [
+        self.backgrnd_coll, self.boundary_coll, self.dom_coll, self.fluid_coll,
+        self.geol_coll, self.image_coll, self.mesh3d_coll, self.well_coll,
+        self.xsect_coll,
+    ]
+    transformed = []
+    try:
+        for collection in collections:
+            for uid in list(collection.get_uids):
+                entity = collection.get_uid_vtk_obj(uid)
+                if entity is None:
+                    continue
+                if hasattr(entity, "points"):
+                    points = entity.points
+                    if len(points):
+                        x, y = transformer.transform(points[:, 0], points[:, 1])
+                        transformed.append((uid, collection, entity, (x, y)))
+                else:
+                    raise TypeError(
+                        f"Unsupported geometry in {collection.__class__.__name__}: {uid}"
+                    )
+        for uid, collection, entity, coordinates in transformed:
+            x, y = coordinates
+            points = entity.points
+            points[:, 0], points[:, 1] = x, y
+            entity.points = points
+            entity.Modified()
+            self.signals.geom_modified.emit([uid], collection)
+    except Exception as error:
+        self.print_terminal(f"Project CRS transformation failed: {error}")
+        return
+    self.project_crs_epsg = to_CRS
+    self.print_terminal(f"Project CRS changed from {from_CRS} to {to_CRS}.")

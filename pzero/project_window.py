@@ -168,7 +168,7 @@ from .three_d_surfaces import (
 )
 
 from pzero.views.dock_window import DockWindow
-from .processing.CRS import CRS_list, CRS_transform_selected
+from .processing.CRS import EPSG_dict, CRS_list, CRS_transform_selected, CRS_transform_project
 
 # import json
 from json import dump as json_dump
@@ -414,7 +414,7 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
 
         """File>CRS actions -> slots"""
         self.actionTransformSelectedCRS.triggered.connect(
-            lambda: CRS_transform_selected(self)
+            lambda: CRS_transform_project(self)
         )
         self.actionListCRS.triggered.connect(lambda: CRS_list(self))
 
@@ -2131,6 +2131,8 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
     # Methods used to save/open/create new projects.
 
     def create_empty(self):
+        self.project_crs_epsg = "no_epsg"
+        self.project_crs_shift = "0, 0"
         """Create empty containers for a new empty project."""
         # this is used to delete open windows when the current project is closed (and a new one is opened)
         self.signals.project_close.emit()
@@ -2337,7 +2339,11 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         self.setEnabled(False)
         try:
             self._save_project_revision(out_dir_name)
-            publish_project_revision(self.out_file_name, f"rev_{now}")
+            publish_project_revision(
+                self.out_file_name, f"rev_{now}",
+                crs=getattr(self, "project_crs_epsg", "no_epsg"),
+                crs_shift=getattr(self, "project_crs_shift", "0, 0"),
+            )
         except Exception as error:
             self.print_terminal(
                 f"Project save failed: {error}. The previous completed revision is unchanged."
@@ -2844,8 +2850,15 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
             )
             if confirm_new == QMessageBox.No:
                 return
+        epsg = input_combo_dialog(
+            parent=self, title="Project CRS", label="Choose project CRS EPSG:",
+            choice_list=list(EPSG_dict),
+        )
+        if epsg is None:
+            return
         # Create empty containers.
         self.create_empty()
+        self.project_crs_epsg = epsg.strip() or "no_epsg"
         # """Save a new empty project to file"""
         # self.save_project()
 
@@ -2861,7 +2874,8 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
             with open(in_file_name, "rt") as project_file:
                 lines = project_file.readlines()
             last_revision = lines[2].strip()
-            test_epsg = lines[4].strip() if len(lines) > 4 else "no_epsg"
+            crs_epsg = lines[4].strip() if len(lines) > 4 else "no_epsg"
+            crs_shift = lines[6].strip() if len(lines) > 6 else "0, 0"
             revision_root = Path(in_file_name[:-3] + "_p0")
             revisions = sorted(
                 (item.name for item in revision_root.iterdir()
@@ -2898,6 +2912,13 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         if selected is None:
             return
         rev_name = revisions[labels.index(selected)]
+        if not crs_epsg or crs_epsg.lower() in {"no_epsg", "test_epsg"}:
+            crs_epsg = input_combo_dialog(
+                parent=self, title="Project CRS", label="Choose project CRS EPSG:",
+                choice_list=list(EPSG_dict),
+            )
+            if crs_epsg is None:
+                return
         in_dir_name = str(revision_root / rev_name)
         if not os_path.isdir(in_dir_name):
             self.print_terminal(f"Could not open project: revision folder is missing: {in_dir_name}")
@@ -2931,13 +2952,16 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
 
         self.create_empty()
         self.out_file_name = in_file_name
+        self.project_crs_epsg = crs_epsg.strip()
+        self.project_crs_shift = crs_shift or "0, 0"
 
         # use try - except to avoid crashing in case a corrupted project is opened
         try:
             self.print_terminal(
                 f"Opening project/revision : {in_file_name}/{rev_name}\n"
             )
-            self.print_terminal(f"Project CRS : {test_epsg}\n")
+            self.print_terminal(f"Project CRS : {self.project_crs_epsg}\n")
+            self.print_terminal(f"Project CRS SHIFT : {self.project_crs_shift}\n")
             if not os_path.isdir(in_dir_name):
                 self.print_terminal(in_dir_name)
                 self.print_terminal("-- ERROR: missing folder --")
