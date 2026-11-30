@@ -34,6 +34,7 @@ from pzero.entities_factory import (
     Plane,
 )
 from pzero.helpers.helper_dialogs import (
+    busy_dialog,
     input_text_dialog,
     input_combo_dialog,
     options_dialog,
@@ -140,6 +141,28 @@ def gocad2vtk(self=None, in_file_name=None, uid_from_name=None):
         reset_legend = True
     else:
         reset_legend = False
+    with busy_dialog(self, "Importing Gocad file..."):
+        _gocad2vtk_read(
+            self,
+            in_file_name,
+            uid_from_name,
+            scenario_default,
+            role_default,
+            feature_from_name,
+            reset_legend,
+        )
+
+
+def _gocad2vtk_read(
+    self,
+    in_file_name,
+    uid_from_name,
+    scenario_default,
+    role_default,
+    feature_from_name,
+    reset_legend,
+):
+    """Parse the GOCAD file for gocad2vtk() once import options are defined."""
     # Open input file as fin.
     fin = open(in_file_name, "rt")
     # Record the number of entities before importing and initialize entity_counter

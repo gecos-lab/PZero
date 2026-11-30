@@ -20,7 +20,11 @@ from pzero.collections.background_collection import BackgroundCollection
 from pzero.collections.fluid_collection import FluidCollection
 from pzero.collections.geological_collection import GeologicalCollection
 from pzero.entities_factory import PolyLine, VertexSet, Attitude
-from pzero.helpers.helper_dialogs import ShapefileAssignmentDialog, options_dialog
+from pzero.helpers.helper_dialogs import (
+    ShapefileAssignmentDialog,
+    busy_dialog,
+    options_dialog,
+)
 from pzero.orientation_analysis import dip_directions2normals
 
 USER_DEFINED_FEATURE_TOKEN = "__user_defined_feature__"
@@ -144,7 +148,8 @@ def shp2vtk(self=None, in_file_name=None, collection=None):
     # try:
     # Read shape file into a GeoPandas dataframe. Each row is an
     # entity with geometry stored in the geometry column in shapely format.
-    gdf = gpd_read_file(in_file_name)
+    with busy_dialog(self, "Reading SHP file..."):
+        gdf = gpd_read_file(in_file_name)
     # print("geometry type: ", gdf.geom_type[0])
     # print("CRS:\n", gdf.crs)
     # if False in gdf.is_valid[:]:

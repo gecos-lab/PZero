@@ -7,7 +7,7 @@ from qtpy.QtWidgets import QFileDialog
 from copy import deepcopy
 import os
 from vtk import vtkXMLImageDataReader
-from pzero.helpers.helper_dialogs import input_combo_dialog
+from pzero.helpers.helper_dialogs import busy_dialog, input_combo_dialog
 
 from pzero.entities_factory import (
     VertexSet,
@@ -121,7 +121,8 @@ def pyvista2vtk(self):
 
         # Read file and detect topology
         try:
-            curr_obj = _read_dataset(in_file_name)
+            with busy_dialog(self, f"Importing {os.path.basename(in_file_name)}..."):
+                curr_obj = _read_dataset(in_file_name)
 
             if not curr_obj.IsA("vtkImageData") and curr_obj.GetNumberOfCells() > 0:
                 # Get topology (CellType) of first cell in object

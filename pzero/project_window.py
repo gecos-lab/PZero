@@ -71,6 +71,7 @@ from pzero.helpers.helper_dialogs import (
     multiple_input_dialog,
     input_one_value_dialog,
     progress_dialog,
+    busy_dialog,
     import_dialog,
     PreviewWidget,
     input_text_dialog,
@@ -4438,16 +4439,17 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
                 x_section_uid = self.xsect_coll.add_entity_from_dict(
                     entity_dict=section_dict
                 )
-            gocad2vtk_section(
-                self=self,
-                in_file_name=in_file_name,
-                uid_from_name=False,
-                x_section_uid=x_section_uid,
-                scenario_default=scenario_default,
-                role_default=role_default,
-                feature_from_name=feature_from_name,
-                append_opt=append_opt,
-            )
+            with busy_dialog(self, f"Importing {x_section_name}..."):
+                gocad2vtk_section(
+                    self=self,
+                    in_file_name=in_file_name,
+                    uid_from_name=False,
+                    x_section_uid=x_section_uid,
+                    scenario_default=scenario_default,
+                    role_default=role_default,
+                    feature_from_name=feature_from_name,
+                    append_opt=append_opt,
+                )
             self.prop_legend.update_widget(parent=self)
 
     def import_gocad_boundary(self):
@@ -4462,11 +4464,12 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         )
         if in_file_name:
             self.print_terminal("in_file_name: " + in_file_name)
-            gocad2vtk_boundary(
-                self=self,
-                in_file_name=in_file_name,
-                uid_from_name=False,
-            )
+            with busy_dialog(self, "Importing Gocad boundary..."):
+                gocad2vtk_boundary(
+                    self=self,
+                    in_file_name=in_file_name,
+                    uid_from_name=False,
+                )
 
     def import_sections(self):
         """Import section traces from different kinds of files."""
@@ -4785,15 +4788,16 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         if args:
             in_file_name, col_names, row_range, index_list, delimiter, origin = args
             self.print_terminal("in_file_name: " + in_file_name)
-            pc2vtk(
-                in_file_name=in_file_name,
-                col_names=col_names,
-                row_range=row_range,
-                usecols=index_list,
-                delimiter=delimiter,
-                self=origin,
-                header_row=0,
-            )
+            with busy_dialog(self, "Importing point cloud..."):
+                pc2vtk(
+                    in_file_name=in_file_name,
+                    col_names=col_names,
+                    row_range=row_range,
+                    usecols=index_list,
+                    delimiter=delimiter,
+                    self=origin,
+                    header_row=0,
+                )
 
     def import_SHP(self):
         # __________________________________________________________________ UPDATE IN shp2vtk.py OR DUPLICATE THIS TO IMPORT SHP GEOLOGY OR BOUNDARY
@@ -4825,7 +4829,10 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         )
         if in_file_name:
             self.print_terminal("in_file_name: " + in_file_name)
-            dem2vtk(self=self, in_file_name=in_file_name, collection="DEMs and DOMs")
+            with busy_dialog(self, "Importing DEM..."):
+                dem2vtk(
+                    self=self, in_file_name=in_file_name, collection="DEMs and DOMs"
+                )
 
     def import_mapimage(self):
         """Import map image and update image collection."""
@@ -4837,7 +4844,8 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         )
         if in_file_name:
             self.print_terminal("in_file_name: " + in_file_name)
-            geo_image2vtk(self=self, in_file_name=in_file_name)
+            with busy_dialog(self, "Importing map image..."):
+                geo_image2vtk(self=self, in_file_name=in_file_name)
 
     def import_xsimage(self):
         """Import XSimage and update image collection."""
@@ -4883,7 +4891,8 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         for path in paths:
             self.print_terminal("in_file_name: " + path)
             try:
-                well2vtk(self, path=path)
+                with busy_dialog(self, f"Importing {os_path.basename(path)}..."):
+                    well2vtk(self, path=path)
                 imported_paths.append(path)
             except Exception as exc:
                 skipped_paths.append(path)

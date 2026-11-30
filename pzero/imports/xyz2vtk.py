@@ -27,7 +27,7 @@ from pandas import to_numeric as pd_to_numeric
 from pyvista import read as pv_read
 
 from pzero.entities_factory import Attitude, VertexSet
-from pzero.helpers.helper_dialogs import PCDataModel, open_files_dialog
+from pzero.helpers.helper_dialogs import PCDataModel, busy_dialog, open_files_dialog
 from pzero.helpers.helper_functions import auto_sep
 from pzero.imports.pc2vtk import COORDINATE_ALIASES, _sanitize_column_name
 from pzero.imports.shp2vtk import (
@@ -1110,12 +1110,13 @@ def xyz2vtk(self=None, in_file_names=None, collection_name="Geology"):
 
     for in_file_name in text_files:
         try:
-            entities_added = _import_tabular_file(
-                self=self,
-                collection=collection,
-                file_path=in_file_name,
-                import_config=import_config,
-            )
+            with busy_dialog(self, f"Importing {os_path.basename(in_file_name)}..."):
+                entities_added = _import_tabular_file(
+                    self=self,
+                    collection=collection,
+                    file_path=in_file_name,
+                    import_config=import_config,
+                )
             imported_count += entities_added
             self.print_terminal(
                 f"Imported tabular XYZ data: {os_path.basename(in_file_name)} "
@@ -1129,7 +1130,8 @@ def xyz2vtk(self=None, in_file_names=None, collection_name="Geology"):
 
     for in_file_name in vtk_files:
         try:
-            points, properties = _extract_from_vtk(in_file_name)
+            with busy_dialog(self, f"Importing {os_path.basename(in_file_name)}..."):
+                points, properties = _extract_from_vtk(in_file_name)
             vtk_obj = _build_vertex_set(points=points, properties=properties)
             entity_dict = _build_entity_dict(
                 collection=collection,

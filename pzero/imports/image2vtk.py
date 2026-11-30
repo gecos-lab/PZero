@@ -26,7 +26,7 @@ from vtkmodules.util import numpy_support
 
 from pzero.collections.image_collection import ImageCollection
 from pzero.entities_factory import MapImage, XsImage
-from pzero.helpers.helper_dialogs import multiple_input_dialog
+from pzero.helpers.helper_dialogs import busy_dialog, multiple_input_dialog
 
 
 supported_image_extensions = {".tif", ".tiff", ".jpg", ".jpeg", ".png"}
@@ -216,9 +216,10 @@ def xs_image2vtk(self=None, in_file_name=None, x_section_uid=None):
         ]
 
         # Read the image and convert to vtk array.
-        vtk_array = image_file_to_vtk(
-            self=self, rio_image=rio_image, in_file_name=in_file_name
-        )
+        with busy_dialog(self, "Importing cross-section image..."):
+            vtk_array = image_file_to_vtk(
+                self=self, rio_image=rio_image, in_file_name=in_file_name
+            )
 
         # Create XsImage entity (inherits from vtk.vtkImageData) and then set all data.
         # Recall that image coords 0,0 are at upper-left and image coords grow along length and -height.

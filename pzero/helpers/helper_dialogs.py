@@ -1,6 +1,7 @@
 """helper_dialogs.py
 PZero© Andrea Bistacchi"""
 
+from contextlib import contextmanager
 from difflib import SequenceMatcher
 
 from os import path as os_path
@@ -8,6 +9,7 @@ from os import path as os_path
 from PySide6.QtCore import QEventLoop, Qt, QAbstractTableModel
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QApplication,
     QMessageBox,
     QInputDialog,
     QLineEdit,
@@ -604,6 +606,20 @@ class progress_dialog(QProgressDialog):
     @property
     def was_canceled(self):
         return self.wasCanceled()
+
+
+@contextmanager
+def busy_dialog(parent=None, label_txt="Loading..."):
+    """Show an indeterminate progress bar while a blocking task (e.g. a file import) runs."""
+    dlg = progress_dialog(
+        max_value=0, title_txt="Please wait", label_txt=label_txt, parent=parent
+    )
+    dlg.setCancelButton(None)
+    QApplication.processEvents()
+    try:
+        yield dlg
+    finally:
+        dlg.close()
 
 
 class PCDataModel(QAbstractTableModel):
