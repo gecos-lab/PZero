@@ -93,4 +93,28 @@ select(t_uid)
 tds.intersection_xs(pw)
 check("TetraSolid placeholder message, no output", any("TetraSolid meshes is not implemented yet" in m for m in messages) and len(pw.mesh3d_coll.df) == n_m)
 
+# a line drawn on cross-section XS2 (E-W, y = 0.1), selected and cut by XS1 -> points in Geology
+from pzero.entities_factory import XsPolyLine  # noqa: E402
+
+xs2 = deepcopy(pw.xsect_coll.entity_dict)
+xs2.update(name="XS2", origin_x=-2.0, origin_y=0.1, origin_z=-2.0, strike=90.0, dip=90.0, length=4.0, height=4.0)
+xs2_uid = pw.xsect_coll.add_entity_from_dict(entity_dict=xs2)
+d = deepcopy(pw.geol_coll.entity_dict)
+d.update(name="xs2_line", uid=str(uuid4()), topology="XsPolyLine", parent_uid=xs2_uid)
+d["vtk_obj"] = XsPolyLine(x_section_uid=xs2_uid, parent=pw)
+d["vtk_obj"].ShallowCopy(pv.Line((-0.5, 0.1, 0.0), (0.5, 0.1, 0.0), resolution=8))
+xs2_line = pw.geol_coll.add_entity_from_dict(entity_dict=d)
+n_g = len(pw.geol_coll.df)
+messages.clear()
+select(xs2_line)
+tds.intersection_xs(pw)
+new_g = pw.geol_coll.df.iloc[n_g:]
+check("line on section XS2 cut by XS1 -> XsVertexSet in Geology, on XS1",
+      list(new_g["topology"]) == ["XsVertexSet"] and list(new_g["parent_uid"]) == [xs_uid])
+messages.clear()
+select(xs_uid)
+tds.intersection_xs(pw)
+check("only the cross-section itself selected: refused, message names the tool",
+      any("intersection xs" in m and "select at least 1" in m for m in messages))
+
 print("RESULT:", "FAILED" if failed else "ALL PASSED")

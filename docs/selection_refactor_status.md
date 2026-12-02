@@ -285,10 +285,11 @@ Watch the PZero terminal and the console for tracebacks.
    button (only entities of that view; there is no `c` shortcut). — PASSED 2026-11-17
 3. — PASSED 2026-11-17. Freeze: during Edit/Move line, table and tree selection (also right-click) cannot change; picking
    still works; everything unfreezes after the tool.
-4. Line tools in a cross-section: line + surface + line selected → Edit line keeps only the last
+4. — PASSED 2026-12-02. Line tools in a cross-section: line + surface + line selected → Edit line keeps only the last
    line; Sort/Resample keep all lines in click order; selection kept after the listed tools; weld
    selects the result; copy tools clear; weld and snap with lines of two sections (or section + map
-   lines) use only the lines of the last clicked line's section.
+   lines) use only the lines of the cross-section of the view they are called from (changed
+   2026-12-02, before: the last clicked line's section; in the map view still the last clicked line's).
 5. Tools on other collections: smoothing/decimation/subdivision/retopo on Fluids and Boundaries
    TriSurfs (output in the same collection, no role/feature in Boundaries); Delaunay/Poisson on fluid
    points; merge to multipart of two lines and of two surfaces (result selected), lines + surface

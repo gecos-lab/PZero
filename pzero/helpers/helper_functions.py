@@ -427,6 +427,7 @@ def _report_tool_exception(self, func, exc):
 def freeze_gui_on(func):
     """Decorator function used to start GUI freeze."""
 
+    @wraps(func)  # keeps the tool name (e.g. in messages of uses_selection)
     def wrapper(self, *args, **kwargs):
         # Disable GUI before function is called.
         self.disable_actions()
@@ -447,6 +448,7 @@ def freeze_gui_off(self):
 def freeze_gui_onoff(func):
     """Decorator function used to freeze and then unfreeze the GUI when some processing, editing etc. is running."""
 
+    @wraps(func)  # keeps the tool name (e.g. in messages of uses_selection)
     def wrapper(self, *args, **kwargs):
         # Disable GUI before function is called.
         self.disable_actions()

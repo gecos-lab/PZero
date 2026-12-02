@@ -253,6 +253,24 @@ class ViewXsection(View2D):
 
     # ================================  Methods specific to Xsection views ============================================
 
+    def entities_removed_update_views(self, updated_uids=None, collection=None):
+        """If the cross-section of this view is deleted (also from this view), the view is closed;
+        other removals are handled as in all views."""
+        if (
+            getattr(collection, "collection_name", None) == "xsect_coll"
+            and self.this_x_section_uid in (updated_uids or [])
+        ):
+            from PySide6.QtCore import QTimer
+
+            self.parent.print_terminal(
+                f"Cross-section {self.this_x_section_name} deleted: its view is closed."
+            )
+            dock = self.parentWidget()
+            if hasattr(dock, "_close_for_project"):
+                QTimer.singleShot(0, dock._close_for_project)
+            return
+        super().entities_removed_update_views(updated_uids=updated_uids, collection=collection)
+
     def set_section_projection(
         self,
     ):  # Store center and direction in internal variables of this view

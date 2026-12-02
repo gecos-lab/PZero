@@ -1100,8 +1100,9 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         topologies:   with valid None, the topologies accepted in any collection (None = any).
         require_properties: only entities having all these properties (e.g. ["Normals"]) are usable.
         same_parent:  inputs and outputs must belong to the same parent (cross-section): only entities
-                      with the parent_uid of the last selected usable entity are used (entities with no
-                      parent form their own group).
+                      with the parent_uid of the cross-section of view (a cross-section view), or else
+                      of the last selected usable entity, are used (entities with no parent form their
+                      own group).
         min_selected: minimum number of usable entities, otherwise nothing changes and None is returned.
         max_selected: the tool uses only the last max_selected usable entities (in click order).
         view:         for tools running in a view, entities not shown in that view are not usable.
@@ -1170,7 +1171,13 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
                 parent = uid_metadata(getattr(self, selection[uid]), uid, "parent_uid", "")
                 return parent if isinstance(parent, str) else ""
 
-            target_parent = parent_of(chosen[-1])
+            # In a cross-section view, the cross-section of the view; elsewhere the parent of the
+            # last selected entity.
+            view_section = getattr(view, "this_x_section_uid", None)
+            if isinstance(view_section, str) and view_section:
+                target_parent = view_section
+            else:
+                target_parent = parent_of(chosen[-1])
             n_before_parent_filter = len(chosen)
             chosen = [uid for uid in chosen if parent_of(uid) == target_parent]
             if len(chosen) < n_before_parent_filter:

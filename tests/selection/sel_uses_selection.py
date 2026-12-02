@@ -122,5 +122,12 @@ select("a1", "b1", "n1")
 check("no-parent lines are their own group (only 1 -> refused)",
       pw.restrict_selection_for_tool(topologies=lines, same_parent=True, min_selected=2) is None)
 check("selection unchanged when refused", pw.selection_uids() == ["a1", "b1", "n1"])
+# in a cross-section view, the section of the view is used, not the one of the last selected line
+section_view = __import__("types").SimpleNamespace(
+    this_x_section_uid="XS_A", actors_df=pd.DataFrame({"uid": ["a1", "a2", "b1", "n1"]}))
+select("a1", "a2", "b1")
+check("cross-section view: lines of the view's section used, last selected line of another section ignored",
+      pw.restrict_selection_for_tool(topologies=lines, same_parent=True, min_selected=2, view=section_view)
+      == ["a1", "a2"] and pw.selection_uids() == ["a1", "a2"])
 
 print("RESULT:", "FAILED" if failed else "ALL PASSED")
