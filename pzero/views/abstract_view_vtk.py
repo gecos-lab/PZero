@@ -1242,49 +1242,6 @@ class ViewVTK(BaseView):
                 )
             else:
                 this_actor = None
-        elif isinstance(plot_entity, TetraSolid):
-            # Handle TetraSolid (tetrahedral volumetric mesh)
-            plot_rgb_option = None
-            if plot_entity.GetNumberOfCells() > 0:
-                # Check if mesh has cells before plotting
-                if any(
-                    [
-                        show_property == "none",
-                        show_property is None,
-                        show_property == "X",
-                        show_property == "Y",
-                        show_property == "Z",
-                    ]
-                ):
-                    show_property = None
-                else:
-                    # Check if property exists and has 3 components (for RGB)
-                    try:
-                        if plot_entity.GetPointData().GetArray(show_property):
-                            n_comp = (
-                                plot_entity.GetPointData()
-                                .GetArray(show_property)
-                                .GetNumberOfComponents()
-                            )
-                            if n_comp == 3:
-                                plot_rgb_option = True
-                    except Exception:
-                        pass
-                this_actor = self.plot_mesh(
-                    uid=uid,
-                    plot_entity=plot_entity,
-                    color_RGB=color_RGB,
-                    show_property=show_property,
-                    color_bar_range=None,
-                    show_property_title=show_property_title,
-                    line_thick=line_thick,
-                    plot_texture_option=False,
-                    plot_rgb_option=plot_rgb_option,
-                    visible=visible,
-                    opacity=opacity,
-                )
-            else:
-                this_actor = None
         elif isinstance(plot_entity, WellTrace):
             plot_rgb_option = None
             if show_property == "none" or show_property is None:
