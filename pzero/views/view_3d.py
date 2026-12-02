@@ -1489,6 +1489,8 @@ class View3D(ViewVTK):
 
     def show_mesh_slicer_dialog(self):
         """Create and show a unified control panel for mesh slicing in both single and multi-slice modes."""
+        # TODO (refactor, postponed): the section creation started from this dialog is processing
+        # done in the view; see the note above _unique_xsection_name.
         # Reuse existing dialog if already open
         try:
             if (
@@ -3421,6 +3423,13 @@ class View3D(ViewVTK):
             return None
         return None
 
+    # TODO (refactor, postponed - see docs/selection_refactor_status.md, "Open items"): the methods
+    # from _unique_xsection_name to _add_xsection_data_from_entity (except
+    # _open_xsection_view_for_uid) create cross-sections and their data from a mesh slice
+    # (vtkCutter, XsVoxet resampling, griddata). This is processing, not view management: move them
+    # to a module (e.g. pzero/xsection_from_slice.py, functions taking the project window, reusing
+    # three_d_surfaces.cutter_input and the intersection code), keeping only the slicer dialog here.
+    # Postponed to avoid conflicts with other branches touching the mesh slicer.
     def _unique_xsection_name(self, base_name):
         """Return a unique cross-section name within the project."""
         try:
@@ -3639,8 +3648,10 @@ class View3D(ViewVTK):
                 return None
 
             def cut_section(plane):
+                from pzero.three_d_surfaces import cutter_input
+
                 cutter = vtkCutter()
-                cutter.SetInputData(src_obj)
+                cutter.SetInputData(cutter_input(src_obj))
                 cutter.SetCutFunction(plane)
                 cutter.Update()
                 cut = cutter.GetOutput()

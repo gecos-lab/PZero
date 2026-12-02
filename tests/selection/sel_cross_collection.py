@@ -446,6 +446,10 @@ check("cross-section tab shows the section name", xs_dock.windowTitle() == "Xsec
 from pzero.views.view_3d import View3D as _View3D  # noqa: E402,F401
 
 pw.resize(1600, 1000)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # this folder (helper)
+from headless_vtk import disable_vtk_rendering  # noqa: E402
+
+disable_vtk_rendering()  # shown windows: no rendering without OpenGL
 pw.show()
 d3_dock = DockWindow(parent=pw, window_type="View3D")
 for _ in range(10):

@@ -263,6 +263,14 @@ All phases done and GUI-tested (checklist below). Left for separate work:
 - Tools specific to the interpretation and cross-section views (`view_interpretation.py`,
   `view_xsection.py`) still keep their own record of picked entities.
 - Exports refactor (deferred by the user).
+- Mesh slicer refactor (postponed by the user, 2026-12-03, to avoid breaking other branches):
+  `view_3d.py` creates cross-sections and their data from a mesh slice (`_unique_xsection_name`,
+  `_section_position_range`, `_section_position_to_slice`, `_create_xsection_from_slicer_slice`,
+  `_add_xsection_data_from_entity`: vtkCutter, XsVoxet resampling, griddata, about 530 lines). Move
+  them to a module (e.g. `pzero/xsection_from_slice.py`) reusing `three_d_surfaces.cutter_input` and
+  the intersection code; View3D keeps the slicer dialog (`show_mesh_slicer_dialog`, about 900
+  lines; whether to move it to a dialogs module is to be decided). Code added with "Merge tables
+  into PyMeshit4" (Riccardo Monti): coordinate before moving. TODO notes are in `view_3d.py`.
 - Point-cloud tools: GUI checks of section 6 (Planar facets from PC clusters, Build Octree), deferred by the user.
 - Done: DEM/TSDom/Voxet intersection with cross-sections and project-to-DEM of boundary lines
   checked in the GUI (2026-12-02). Lines in DEMs and DOMs (DomXs, from the intersection) are

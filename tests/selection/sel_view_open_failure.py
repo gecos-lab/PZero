@@ -26,6 +26,10 @@ def check(label, cond):
 
 
 pw = ProjectWindow()
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # this folder (helper)
+from headless_vtk import disable_vtk_rendering  # noqa: E402
+
+disable_vtk_rendering()  # shown windows: no rendering without OpenGL
 pw.show()
 terminal = []
 pw.print_terminal = lambda string=None: terminal.append(str(string))

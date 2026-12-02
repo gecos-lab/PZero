@@ -459,6 +459,10 @@ app.processEvents()
 from pzero.views.dock_window import DockWindow  # noqa: E402
 
 pw.resize(1400, 900)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # this folder (helper)
+from headless_vtk import disable_vtk_rendering  # noqa: E402
+
+disable_vtk_rendering()  # shown windows: no rendering without OpenGL
 pw.show()
 stereo_dock = DockWindow(parent=pw, window_type="ViewStereoplot")
 sv = stereo_dock.canvas

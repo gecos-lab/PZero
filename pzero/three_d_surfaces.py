@@ -2181,6 +2181,17 @@ def subdivision_resampling(self, mode=0, type="linear", n_subd=2):
             return
 
 
+def cutter_input(vtk_obj=None):
+    """Prepare a dataset to be cut by vtkCutter. For polydata, VTK uses the multithreaded
+    vtkPolyDataPlaneCutter; the cell map and point-to-cell links of vtkPolyData are built lazily on
+    first access, which is thread-safe only if done once from a single thread. They are built here,
+    before the cut (no effect on other datasets). Returns vtk_obj."""
+    if isinstance(vtk_obj, vtkPolyData) and vtk_obj.GetNumberOfCells() > 0:
+        vtk_obj.BuildCells()
+        vtk_obj.BuildLinks()
+    return vtk_obj
+
+
 def xsection_intersection_polyline_parts(vtk_obj=None, vtk_plane=None):
     """Return cleaned polyline parts from cutting a polydata object with an XSection plane."""
     if vtk_obj is None or vtk_plane is None:
@@ -2188,7 +2199,7 @@ def xsection_intersection_polyline_parts(vtk_obj=None, vtk_plane=None):
 
     cutter = vtkCutter()
     cutter.SetCutFunction(vtk_plane)
-    cutter.SetInputData(vtk_obj)
+    cutter.SetInputData(cutter_input(vtk_obj))
     cutter.Update()
 
     cutter_clean = vtkCleanPolyData()
@@ -2298,7 +2309,7 @@ def intersection_xs(self):
                     cutter.SetCutFunction(
                         self.xsect_coll.get_uid_vtk_plane(xsect_uid)
                     )
-                    cutter.SetInputData(source_coll.get_uid_vtk_obj(uid))
+                    cutter.SetInputData(cutter_input(source_coll.get_uid_vtk_obj(uid)))
                     cutter.Update()
                     if cutter.GetOutput().GetNumberOfPoints() > 0:
                         # Create new dict for the new XsVertexSet
@@ -2361,7 +2372,7 @@ def intersection_xs(self):
                 # Get cutter - a polydata slice cut across the voxet.
                 cutter = vtkCutter()
                 cutter.SetCutFunction(self.xsect_coll.get_uid_vtk_plane(xsect_uid))
-                cutter.SetInputData(source_coll.get_uid_vtk_obj(uid))
+                cutter.SetInputData(cutter_input(source_coll.get_uid_vtk_obj(uid)))
                 cutter.Update()
                 if cutter.GetOutput().GetNumberOfPoints() > 0:
                     cutter.GetOutput().GetPointData().SetActiveScalars(
@@ -2526,7 +2537,7 @@ def intersection_xs(self):
                 # cutter
                 cutter = vtkCutter()
                 cutter.SetCutFunction(self.xsect_coll.get_uid_vtk_plane(xsect_uid))
-                cutter.SetInputData(source_coll.get_uid_vtk_obj(uid))
+                cutter.SetInputData(cutter_input(source_coll.get_uid_vtk_obj(uid)))
                 cutter.Update()
                 # Create new dict for the new DomXs
                 obj_dict = deepcopy(source_coll.entity_dict)
