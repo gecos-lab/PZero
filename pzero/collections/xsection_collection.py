@@ -369,7 +369,8 @@ class XSectionCollection(BaseCollection):
     def remove_entities(self, uids: list) -> list:
         """
         Remove row from dataframe and reset data model.
-        NOTE THAT AT THE MOMENT REMOVING A SECTION DOES NOT REMOVE THE ASSOCIATED OBJECTS.
+        The entities on the sections are removed or detached before, by ProjectWindow.entity_remove
+        (_remove_or_detach_section_entities).
         """
         uids = self.df.loc[self.df["uid"].isin(uids), "uid"].tolist()
         if not uids:

@@ -375,6 +375,40 @@ class BaseCollection(ABC):
         """Set xsection uid from uid."""
         self.df.loc[self.df["uid"] == uid, "parent_uid"] = parent_uid
 
+    def can_detach_from_x_section(self, uid: str = None) -> bool:
+        """True if the entity can be kept without its cross-section: its VTK object has a downgrade
+        method and the downgraded class is a valid topology of this collection."""
+        vtk_obj = self.get_uid_vtk_obj(uid)
+        return (
+            hasattr(vtk_obj, "downgrade")
+            and type(vtk_obj.downgrade()).__name__ in self.valid_topologies
+        )
+
+    def detach_from_x_section(self, uids: list = None) -> list:
+        """Detach entities from their cross-section, in place (same uid, metadata and properties): the
+        VTK object is replaced by its downgraded class (XsPolyLine -> PolyLine, XsVertexSet ->
+        VertexSet, see their downgrade methods), topology changed accordingly, parent_uid emptied.
+        Entities that cannot be downgraded into this collection are skipped. Views replace the
+        actors (entities_removed + entities_added). Returns the detached uids."""
+        detached = []
+        for uid in uids or []:
+            if uid not in set(self.df["uid"]):
+                continue
+            if not self.can_detach_from_x_section(uid):
+                continue
+            new_obj = self.get_uid_vtk_obj(uid).downgrade()
+            topology = type(new_obj).__name__
+            row = self.df.index[self.df["uid"] == uid][0]
+            self.df.at[row, "vtk_obj"] = new_obj
+            self.df.at[row, "topology"] = topology
+            self.df.at[row, "parent_uid"] = ""
+            detached.append(uid)
+        if detached:
+            self.table_model.layoutChanged.emit()
+            self.parent.signals.entities_removed.emit(detached, self)
+            self.parent.signals.entities_added.emit(detached, self)
+        return detached
+
     def get_xuid_uid(self, xuid: str = None) -> list:
         """Get the uids of the geological objects for the corresponding xsec uid"""
         # Use the query method in the future?

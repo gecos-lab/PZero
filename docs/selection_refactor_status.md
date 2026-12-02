@@ -185,6 +185,12 @@ Phase 4 follow-ups included in the same commit:
   dock and left the dock area too. `DockWindow` removes the dock and the half-built view, reports in
   the terminal, and tabs new views only with docks in the right dock area. Test:
   `sel_view_open_failure.py`.
+- Removing cross-sections (`ProjectWindow.entity_remove`) asks once whether the entities on them are
+  removed too or kept detached: `XsPolyLine.downgrade()` / `XsVertexSet.downgrade()` give a PolyLine /
+  VertexSet, swapped in place by `collection.detach_from_x_section` (same uid, metadata, properties,
+  selection; no parent_uid). DomXs, XsImage and XsVoxet cannot exist without their section
+  (`can_detach_from_x_section` False) and are removed in both cases. A cross-section view closes when its section is removed
+  (`ViewXsection.entities_removed_update_views`).
   Test: `tests/selection/sel_import_conversion.py`.
 - Merge to multipart, weld and snap: inputs and outputs belong to one cross-section; only entities
   with the parent_uid of the last selected one are used (`same_parent=True`), others deselected.

@@ -1224,10 +1224,15 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         return chosen
 
     def _prune_selection(self, uids=None, collection=None):
-        """Slot for entities_removed: drop removed entities from the selection."""
+        """Slot for entities_removed: drop removed entities from the selection. Entities still in
+        their collection (replaced in place, e.g. detached from a removed cross-section) stay."""
         if isinstance(uids, str):
             uids = [uids]
-        uids = [uid for uid in (uids or []) if isinstance(uid, str) and self.is_selected(uid)]
+        still_there = set(collection.get_uids) if hasattr(collection, "get_uids") else set()
+        uids = [
+            uid for uid in (uids or [])
+            if isinstance(uid, str) and self.is_selected(uid) and uid not in still_there
+        ]
         if uids:
             self.set_selection(uids=uids, mode="remove", source=self)
 
@@ -1432,8 +1437,75 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         uids_by_collection = {}
         for uid in uids:
             uids_by_collection.setdefault(entity_collection(self, uid), []).append(uid)
+        section_uids = uids_by_collection.get(self.xsect_coll, [])
+        if section_uids and not self._remove_or_detach_section_entities(section_uids):
+            return  # cancelled
         for collection, collection_uids in uids_by_collection.items():
-            collection.remove_entities(collection_uids)
+            # entities already removed with their cross-section are skipped
+            collection_uids = [u for u in collection_uids if u in set(collection.get_uids)]
+            if collection_uids:
+                collection.remove_entities(collection_uids)
+
+    # Collections that can hold entities on a cross-section (parent_uid = section uid).
+    _SECTION_ENTITY_COLLECTIONS = (
+        "geol_coll", "fluid_coll", "backgrnd_coll", "boundary_coll", "dom_coll", "image_coll",
+        "mesh3d_coll",
+    )
+
+    def _remove_or_detach_section_entities(self, section_uids=None):
+        """Before cross-sections are removed: ask whether the entities on them are removed too or
+        kept, detached from the section (collection.detach_from_x_section: no parent_uid,
+        XsPolyLine -> PolyLine, XsVertexSet -> VertexSet). Entities that cannot exist without
+        their section (collection.can_detach_from_x_section False: DomXs, XsImage, XsVoxet) are
+        removed in both cases. Returns False if cancelled."""
+        on_sections = []  # (collection, uid, can be detached)
+        for collection_name in self._SECTION_ENTITY_COLLECTIONS:
+            collection = getattr(self, collection_name, None)
+            if collection is None or "parent_uid" not in collection.df.columns:
+                continue
+            for uid in collection.df.loc[collection.df["parent_uid"].isin(section_uids), "uid"]:
+                on_sections.append((collection, uid, collection.can_detach_from_x_section(uid)))
+        if not on_sections:
+            return True
+        n_detachable = sum(1 for _, _, detachable in on_sections if detachable)
+        n_only_removed = len(on_sections) - n_detachable
+        message = f"{len(on_sections)} entities are on the cross-sections being removed."
+        if n_only_removed:
+            message += (
+                f"\n{n_only_removed} of them (intersections of DEMs/DOMs, section images and "
+                "meshes) cannot exist without their cross-section and are removed in any case."
+            )
+        if n_detachable:
+            message += (
+                "\n\nRemove the other entities too, or keep them detached from the cross-section "
+                "(as PolyLine / VertexSet, no longer linked to a section)?"
+            )
+            choice = options_dialog(
+                title="Remove cross-sections",
+                message=message,
+                yes_role="Remove them",
+                no_role="Keep them detached",
+                reject_role="Cancel",
+            )
+        else:
+            choice = options_dialog(
+                title="Remove cross-sections",
+                message=message,
+                yes_role="Remove them",
+                no_role=None,
+                reject_role="Cancel",
+            )
+        if choice not in (0, 1) or (choice == 1 and not n_detachable):
+            return False
+        to_detach, to_remove = {}, {}
+        for collection, uid, detachable in on_sections:
+            target = to_detach if choice == 1 and detachable else to_remove
+            target.setdefault(collection, []).append(uid)
+        for collection, uids in to_detach.items():
+            collection.detach_from_x_section(uids)
+        for collection, uids in to_remove.items():
+            collection.remove_entities(uids)
+        return True
 
     def _get_seismic_image_uids(self):
         """Return the uid set of imported seismic images currently stored in the project."""

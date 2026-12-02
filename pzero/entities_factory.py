@@ -1165,6 +1165,13 @@ class XsVertexSet(VertexSet):
         xvset_copy.DeepCopy(self)
         return xvset_copy
 
+    def downgrade(self):
+        """The same points and properties as a VertexSet, not linked to a cross-section (e.g. when
+        the cross-section is removed and its entities are kept)."""
+        vertex_set = VertexSet()
+        vertex_set.ShallowCopy(self)
+        return vertex_set
+
     @property
     def points_W(self):
         """Returns W coordinate (distance along the Xsection horizontal axis) from X and Y coordinates of the entity."""
@@ -1228,6 +1235,13 @@ class XsPolyLine(PolyLine):
         xpline_copy = XsPolyLine()
         xpline_copy.DeepCopy(self)
         return xpline_copy
+
+    def downgrade(self):
+        """The same line and properties as a PolyLine, not linked to a cross-section (e.g. when the
+        cross-section is removed and its entities are kept)."""
+        polyline = PolyLine()
+        polyline.ShallowCopy(self)
+        return polyline
 
     @property
     def points_W(self):
