@@ -251,8 +251,11 @@ All phases done and GUI-tested (checklist below). Left for separate work:
   `view_xsection.py`) still keep their own record of picked entities.
 - Exports refactor (deferred by the user).
 - Point-cloud tools: GUI checks of section 6 (Planar facets from PC clusters, Build Octree), deferred by the user.
-- Not covered by headless tests: DEM/TSDom/Voxet intersection branches, project-to-DEM of boundary
-  lines, mouse picking, visual look of the highlight.
+- Done: DEM/TSDom/Voxet intersection with cross-sections and project-to-DEM of boundary lines
+  checked in the GUI (2026-12-02). Lines in DEMs and DOMs (DomXs, from the intersection) are
+  highlighted in yellow like other lines, not with a bounding box (`_highlight_actor`).
+- Done: mouse picking and the visual look of the highlight are checked in the GUI (checklist items
+  1 and 2, PASSED 2026-11-17); headless tests check the highlight settings.
 
 ## Headless tests
 

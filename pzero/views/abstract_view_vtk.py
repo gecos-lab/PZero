@@ -214,9 +214,16 @@ class ViewVTK(BaseView):
 
         # Surfaces, DEMs/DOMs, images, meshes: yellow line along the outer border. Closed surfaces
         # have no border and get yellow edges; point clouds and closed volumes get a bounding box.
+        # Lines in those collections (e.g. DomXs, intersections of DEMs and DOMs with a
+        # cross-section) turn yellow like all other lines.
+        is_line = (
+            is_polydata
+            and data.GetNumberOfLines() > 0
+            and data.GetNumberOfPolys() + data.GetNumberOfStrips() == 0
+        )
         if (
             is_surface
-            or collection in self._HIGHLIGHT_OUTLINE_COLLECTIONS
+            or (collection in self._HIGHLIGHT_OUTLINE_COLLECTIONS and not is_line)
             or not is_polydata
         ):
             border = self._highlight_border(uid, data)

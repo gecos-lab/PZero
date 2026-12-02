@@ -10,6 +10,7 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]
 from PySide6.QtWidgets import QApplication
 
 app = QApplication.instance() or QApplication(sys.argv)
+import numpy as np  # noqa: E402
 import pyvista as pv  # noqa: E402
 from pzero.project_window import ProjectWindow  # noqa: E402
 from pzero.entities_factory import TriSurf, PolyLine  # noqa: E402
@@ -117,6 +118,35 @@ pw.set_selection(mode="clear")
 flush()
 check("border outline removed on deselect", f"{plane_uid}_silh" not in v1.plotter.renderer.actors)
 
+# DEMs and DOMs: a line (DomXs, intersection with a cross-section) turns yellow like other lines;
+# a point cloud gets a bounding box
+from pzero.entities_factory import PCDom  # noqa: E402
+
+
+def add_dom(topology, obj, name):
+    d = deepcopy(pw.dom_coll.entity_dict)
+    d.update(name=name, uid=str(uuid4()), topology=topology, vtk_obj=obj)
+    return pw.dom_coll.add_entity_from_dict(entity_dict=d)
+
+
+domxs = PolyLine()
+domxs.ShallowCopy(pv.Line((0, 0, 3), (1, 0, 3), resolution=5))
+domxs_uid = add_dom("DomXs", domxs, "dem_xs")
+cloud = PCDom()
+cloud.ShallowCopy(pv.PolyData(np.random.default_rng(1).random((200, 3))))
+cloud.generate_cells()
+cloud_uid = add_dom("PCDom", cloud, "cloud")
+flush()
+pw.set_selection(mode="clear")
+pw.set_selection([domxs_uid, cloud_uid], collection="dom_coll")
+flush()
+check("DomXs line in DEMs and DOMs turns yellow, no bounding box",
+      tuple(round(c, 3) for c in prop(v1, domxs_uid).GetColor()) == (1.0, 1.0, 0.0)
+      and f"{domxs_uid}_silh" not in v1.plotter.renderer.actors)
+check("point cloud in DEMs and DOMs gets a bounding box", f"{cloud_uid}_silh" in v1.plotter.renderer.actors)
+pw.set_selection(mode="clear")
+flush()
+
 # line tool with a line and a surface selected: surface ignored, selection unchanged
 from pzero.two_d_lines import start_checked_line_tool
 pw.tabWidgetTopLeft.setCurrentWidget(pw.tabGeology)
@@ -208,7 +238,6 @@ check("no traceback while redrawing", "Traceback" not in stderr.getvalue())
 check("Calculate Dip/Direction reports in the terminal",
       any("Dip/direction set on nsurf" in m for m in terminal) and "All dip/directions set." in terminal)
 
-import numpy as np  # noqa: E402
 
 # several TriSurfs showing a component (Normals[2]): Invert normals, then Calculate Dip/Direction
 # (which adds properties) keep it shown, in the actor and in the tree
