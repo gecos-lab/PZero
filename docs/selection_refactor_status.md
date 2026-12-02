@@ -180,6 +180,11 @@ Phase 4 follow-ups included in the same commit:
   point or cell RGB / RGBA property (uint8 0-255 or floats 0-1). Textures of DOM surfaces (e.g. OBJ
   with an image texture; TCoords are kept) are left for the future. Test: `sel_dom_surface.py`.
   View `closeEvent` no longer calls the non-existent `renderer.Finalize()`.
+- Views that fail while opening (or a cross-section view with no section chosen) no longer leave a
+  stray dock/view drawn at the top left of the project window; new views were tabified with such a
+  dock and left the dock area too. `DockWindow` removes the dock and the half-built view, reports in
+  the terminal, and tabs new views only with docks in the right dock area. Test:
+  `sel_view_open_failure.py`.
   Test: `tests/selection/sel_import_conversion.py`.
 - Merge to multipart, weld and snap: inputs and outputs belong to one cross-section; only entities
   with the parent_uid of the last selected one are used (`same_parent=True`), others deselected.

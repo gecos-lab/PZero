@@ -42,26 +42,46 @@ class DockWindow(QDockWidget):
 
         # Create the graphical window as a QWidget to be included in the QDockWidget as its canvas content
         # This list must be updated if new window classes are added.
-        if window_type == "View3D":
-            self.canvas = View3D(parent=parent)
-        elif window_type == "ViewMap":
-            self.canvas = ViewMap(parent=parent)
-        elif window_type == "ViewXsection":
-            self.canvas = ViewXsection(parent=parent)
-        elif window_type == "ViewStereoplot":
-            self.canvas = ViewStereoplot(parent=parent)
-        elif window_type == "ViewInterpretation":
-            self.canvas = ViewInterpretation(parent=parent)
-        elif window_type == "ViewTable":
-            self.canvas = ViewTable(parent=parent)
-        else:
+        view_classes = {
+            "View3D": View3D,
+            "ViewMap": ViewMap,
+            "ViewXsection": ViewXsection,
+            "ViewStereoplot": ViewStereoplot,
+            "ViewInterpretation": ViewInterpretation,
+            "ViewTable": ViewTable,
+        }
+        self.canvas = None
+        if window_type not in view_classes:
             # Exit doing nothing in case the window type is not supported/recognized.
-            print("window type not recognized")
+            parent.print_terminal(f"Window type not recognized: {window_type}")
+            self._discard(parent)
             return
+        # Views already on the project window: a view that fails in its constructor is found as
+        # the new one (the constructor never returns it).
+        views_before = set(self._child_views(parent))
+        try:
+            self.canvas = view_classes[window_type](parent=parent)
+            # Add the content widget to the dock widget and add the dock widget to the main project
+            # window. After this has been set, self.canvas is the same object as self.widget().
+            self.setWidget(self.canvas)
+        except Exception as exc:
+            # A view that fails (or is cancelled, e.g. no cross-section chosen) while it opens must
+            # not stay on the project window as a stray dock or canvas, drawn at its top left.
+            cancelled = (
+                window_type == "ViewXsection"
+                and self.canvas is not None
+                and not getattr(self.canvas, "this_x_section_uid", None)
+            )
+            if not cancelled:  # a cancelled choice needs no message
+                import traceback
 
-        # Add the content widget to the dock widget and add the dock widget to the main project window.
-        # After this has been set, calling self.canvas returns the same object as calling self.widget().
-        self.setWidget(self.canvas)
+                parent.print_terminal(
+                    f"{window_type} could not be opened: {exc}\n{traceback.format_exc()}"
+                )
+            self._discard(
+                parent, [v for v in self._child_views(parent) if v not in views_before]
+            )
+            return
         # Cross-section views show the name of their section in the tab (chosen when the view opens).
         x_section_name = getattr(self.canvas, "this_x_section_name", None)
         if window_type == "ViewXsection" and x_section_name:
@@ -70,10 +90,16 @@ class DockWindow(QDockWidget):
 
         # Make all dock widgets tabbed if more than one is open: tab this view with the first other
         # docked view (findChildren also returns this dock itself, so it cannot be used directly).
+        # Only docks really in the right dock area: tabifying with a dock outside the layout (e.g.
+        # left over by a view that failed to open) would take this dock out of the layout too.
         other_docked_views = [
             dock
             for dock in parent.findChildren(DockWindow)
-            if dock is not self and not dock.isFloating()
+            if dock is not self
+            and not dock.isFloating()
+            and getattr(dock, "canvas", None) is not None
+            and parent.dockWidgetArea(dock) == Qt.RightDockWidgetArea
+            and not dock.isHidden()
         ]
         if other_docked_views:
             parent.tabifyDockWidget(other_docked_views[0], self)
@@ -122,6 +148,52 @@ class DockWindow(QDockWidget):
             self.canvas.plotter.add_camera_orientation_widget()
         except Exception:
             pass
+
+    @staticmethod
+    def _child_views(parent=None):
+        """Views (QMainWindow) that are direct children of the project window, i.e. not in a dock."""
+        from PySide6.QtWidgets import QMainWindow
+
+        return [w for w in parent.findChildren(QMainWindow) if w.parentWidget() is parent]
+
+    def _discard(self, parent=None, stray_views=()):
+        """Remove this dock, and its view if it was built (or the views left by a failed
+        constructor, stray_views), after a failed or cancelled opening."""
+        try:
+            parent.signals.project_close.disconnect(self._close_for_project)
+        except (RuntimeError, TypeError):
+            pass
+        canvases = [c for c in [self.canvas, *stray_views] if c is not None]
+        self.canvas = None
+        for canvas in dict.fromkeys(canvases):
+            self._remove_view(canvas)
+        self._canvas_disposed = True
+        self.hide()
+        self.setParent(None)
+        self.deleteLater()
+
+    @staticmethod
+    def _remove_view(canvas=None):
+        """Disconnect, close the plotter of and delete a view that is not in a dock."""
+        from shiboken6 import isValid
+
+        try:
+            if isValid(canvas):
+                try:
+                    canvas.disconnect_all_signals()
+                except Exception:
+                    pass
+                plotter = getattr(canvas, "plotter", None)
+                if plotter is not None:
+                    try:
+                        plotter.close()
+                    except Exception:
+                        pass
+                canvas.hide()
+                canvas.setParent(None)
+                canvas.deleteLater()
+        except RuntimeError:
+            pass  # view whose base class was never initialised: nothing to remove
 
     def _dispose_canvas(self):
         """Disconnect before deletion, including project changes via deleteLater."""
