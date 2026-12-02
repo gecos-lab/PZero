@@ -81,6 +81,7 @@ mesh.point_data["Plunge (deg)"] = np.zeros(mesh.n_points)
 vtk_file = os.path.join(tmp, "surface.vtp")
 mesh.save(vtk_file)
 pv2.QFileDialog = types.SimpleNamespace(getOpenFileName=lambda *a, **k: (vtk_file, ""))
+pv2.input_combo_dialog = lambda **kw: kw["choice_list"][0]  # TriSurf in Geology
 pv2.pyvista2vtk(pw)
 kept_uid = pw.geol_coll.df["uid"].iloc[-1]
 check("VTK: conversion refused -> original names kept",
@@ -113,6 +114,99 @@ check("point cloud: R, G, B -> RGB; nx, ny, nz -> Normals; Dip (degrees) -> Dip"
 check("point cloud: RGB values and normals kept as given (upward normal not flipped)",
       np.array_equal(pc.get_point_data("RGB")[0], [255, 0, 0]) and pc.get_point_data("Normals")[1, 2] > 0)
 check("point cloud: asked once", len(asked) == 1)
+
+# ---- Import VTK/PLY/OBJ/STL: the user chooses entity type and collection
+offered = []
+
+
+def import_as(path, label_start):
+    pv2.QFileDialog = types.SimpleNamespace(getOpenFileName=lambda *a, **k: (path, ""))
+
+    def choose(**kw):
+        offered.append(kw["choice_list"])
+        return next(c for c in kw["choice_list"] if c.startswith(label_start))
+
+    pv2.input_combo_dialog = choose
+    pv2.pyvista2vtk(pw)
+
+
+rng_i = np.random.default_rng(4)
+small_cloud = pv.PolyData(rng_i.random((50, 3)))
+small_cloud.point_data["RGB"] = (rng_i.random((50, 3)) * 255).astype(np.uint8)
+small_ply = os.path.join(tmp, "small_cloud.ply")
+small_cloud.save(small_ply, texture="RGB")
+n_dom = len(pw.dom_coll.df)
+import_as(small_ply, "Point cloud (PCDom)")
+check("points: offered as VertexSet in Geology, Fluids, Background, or point cloud (PCDom) in DEMs and DOMs",
+      offered[-1] == ["VertexSet in Geology", "VertexSet in Fluids", "VertexSet in Background",
+                      "Point cloud (PCDom) in DEMs and DOMs"])
+check("points imported as a point cloud in DEMs and DOMs, with RGB",
+      len(pw.dom_coll.df) == n_dom + 1 and pw.dom_coll.df["topology"].iloc[-1] == "PCDom"
+      and "RGB" in pw.dom_coll.df["properties_names"].iloc[-1])
+big_cloud = pv.PolyData(rng_i.random((12000, 3)))
+big_ply = os.path.join(tmp, "big_cloud.ply")
+big_cloud.save(big_ply)
+n_fluid = len(pw.fluid_coll.df)
+import_as(big_ply, "VertexSet in Fluids")
+check("large point set: point cloud proposed first; imported as VertexSet in Fluids when chosen",
+      offered[-1][0].startswith("Point cloud") and len(pw.fluid_coll.df) == n_fluid + 1
+      and pw.fluid_coll.df["topology"].iloc[-1] == "VertexSet")
+line_file = os.path.join(tmp, "line.vtp")
+pv.Line((0, 0, 0), (1, 1, 0), resolution=4).save(line_file)
+n_bound = len(pw.boundary_coll.df)
+import_as(line_file, "PolyLine in Boundaries")
+check("lines: PolyLine in Geology, Fluids, Background, Boundaries; imported in Boundaries",
+      offered[-1] == ["PolyLine in Geology", "PolyLine in Fluids", "PolyLine in Background", "PolyLine in Boundaries"]
+      and len(pw.boundary_coll.df) == n_bound + 1 and pw.boundary_coll.df["topology"].iloc[-1] == "PolyLine")
+quad_file = os.path.join(tmp, "quads.stl")
+pv.Plane(i_resolution=3, j_resolution=3).triangulate().save(quad_file)
+n_dom = len(pw.dom_coll.df)
+import_as(quad_file, "DOM surface (TSDom)")
+check("surfaces: TriSurf in the four collections or DOM surface (TSDom); imported as TSDom",
+      offered[-1][-1] == "DOM surface (TSDom) in DEMs and DOMs" and len(offered[-1]) == 5
+      and pw.dom_coll.df["topology"].iloc[-1] == "TSDom" and len(pw.dom_coll.df) == n_dom + 1)
+obj_file = os.path.join(tmp, "quads.obj")
+pv.Plane(i_resolution=3, j_resolution=3).save(obj_file)  # quads: triangulated
+n_geo = len(pw.geol_coll.df)
+import_as(obj_file, "TriSurf in Geology")
+added = pw.geol_coll.get_uid_vtk_obj(pw.geol_coll.df["uid"].iloc[-1])
+check("quad surface (OBJ) triangulated into a TriSurf in Geology",
+      len(pw.geol_coll.df) == n_geo + 1 and pw.geol_coll.df["topology"].iloc[-1] == "TriSurf"
+      and added.GetNumberOfPolys() == 18)
+vtu_file = os.path.join(tmp, "triangles.vtu")
+pv.Plane(i_resolution=2, j_resolution=2).triangulate().cast_to_unstructured_grid().save(vtu_file)
+import_as(vtu_file, "TriSurf in Fluids")
+check("unstructured grid of triangles (.vtu) imported as a TriSurf",
+      pw.fluid_coll.df["topology"].iloc[-1] == "TriSurf"
+      and pw.fluid_coll.get_uid_vtk_obj(pw.fluid_coll.df["uid"].iloc[-1]).GetNumberOfPolys() == 8)
+
+# empty (or damaged, e.g. all zero bytes) file: reported, nothing imported, no question
+empty_file = os.path.join(tmp, "damaged.obj")
+with open(empty_file, "wb") as f:
+    f.write(bytes(1000))
+counts = [len(c.df) for c in (pw.geol_coll, pw.fluid_coll, pw.dom_coll)]
+offered.clear()
+terminal.clear()
+import_as(empty_file, "TriSurf")
+check("damaged file: reported as containing no points, nothing imported, no question",
+      not offered and any("contains no points" in t for t in terminal)
+      and counts == [len(c.df) for c in (pw.geol_coll, pw.fluid_coll, pw.dom_coll)])
+
+# TSDom (not fully implemented): shown as a plain surface, without "actor with no class"
+from pzero.views.view_3d import View3D  # noqa: E402
+from pzero.views.view_map import ViewMap  # noqa: E402
+
+tsdom_uid = pw.dom_coll.df.loc[pw.dom_coll.df["topology"] == "TSDom", "uid"].iloc[-1]
+terminal.clear()
+for view_class in (View3D, ViewMap):
+    view = view_class(parent=pw)
+    for _ in range(3):
+        app.processEvents()
+    actor_row = view.actors_df.loc[view.actors_df["uid"] == tsdom_uid]
+    check(f"{view_class.__name__}: TSDom shown as a surface (temporary failsafe)",
+          len(actor_row) == 1 and actor_row["actor"].values[0] is not None)
+    view.close()
+check("no 'actor with no class' for TSDom", not any("no class" in t for t in terminal))
 
 __import__("shutil").rmtree(tmp, ignore_errors=True)
 print("RESULT:", "FAILED" if failed else "ALL PASSED")

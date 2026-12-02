@@ -94,6 +94,13 @@ normal_x, ...) and lowercase normals are converted (`plan_imported_properties`,
 for point clouds R/G/B (Red/Green/Blue) become RGB. The changes are listed and confirmed once per
 import command (all its files and entities).
 
+Import VTK/PLY/OBJ/STL reads VTK files (points, lines, surfaces, tetrahedral meshes, voxets) and
+PLY/OBJ/STL files (points, lines, surfaces only). Points, lines and surfaces are imported as the
+user chooses: points as VertexSet (Geology, Fluids, Background) or point cloud (PCDom, DEMs and
+DOMs; proposed first above 10000 points), lines as PolyLine (Geology, Fluids, Background,
+Boundaries), surfaces as TriSurf (same four collections) or DOM surface (TSDom). Quads and polygons
+are triangulated.
+
 When a project is opened, these names are renamed to the canonical ones in the entity metadata
 (`properties_names`), in the VTK point, cell and field arrays and in the property legend, and
 the renaming is reported in the terminal (`normalize_orientation_names`). Importers (xyz/csv,

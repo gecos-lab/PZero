@@ -432,9 +432,7 @@ def freeze_gui_on(func):
         self.disable_actions()
         # the wrapped function goes here, with try-except to avoid crashes
         try:
-            print(f"Function {func} started.")
             func(self, *args, **kwargs)
-            print(f"Function {func} ended successfully.")
         except Exception as exc:
             _report_tool_exception(self, func, exc)
 
@@ -455,9 +453,7 @@ def freeze_gui_onoff(func):
         # the wrapped function goes here, with try-except to avoid crashes
         result = None
         try:
-            print(f"Function {func} started.")
             result = func(self, *args, **kwargs)
-            print(f"Function {func} ended successfully.")
         except Exception as exc:
             _report_tool_exception(self, func, exc)
         # Enable GUI after function is called.

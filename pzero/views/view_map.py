@@ -20,6 +20,7 @@ from ..entities_factory import (
     VertexSet,
     PolyLine,
     TriSurf,
+    TSDom,
     TetraSolid,
     XsVertexSet,
     XsPolyLine,
@@ -120,7 +121,9 @@ class ViewMap(View2D):
             self.print_terminal(f"no collection: {coll_name}")
             this_actor = None
         # Then plot the vtk object with proper options.
-        if isinstance(plot_entity, (PolyLine, TriSurf, XsPolyLine)) and not isinstance(
+        # TEMPORARY failsafe until DOM surfaces are implemented: a TSDom is shown as a plain
+        # surface, like a TriSurf (no texture). Remove TSDom from this tuple when it has its own branch.
+        if isinstance(plot_entity, (PolyLine, TriSurf, XsPolyLine, TSDom)) and not isinstance(
             plot_entity, WellTrace
         ):
             plot_rgb_option = None

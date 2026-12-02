@@ -168,7 +168,17 @@ Phase 4 follow-ups included in the same commit:
   import command (`start_property_import`, `convert_imported_entity`): orientation names with or
   without units, normals components and lowercase normals -> Normals (sign kept), R/G/B -> RGB for
   point clouds. Point-cloud normals are no longer flipped downwards. ply2vtk/obj2vtk/stl2vtk are
-  exporters. Test: `tests/selection/sel_import_conversion.py`.
+  exporters. Import VTK/PLY/OBJ/STL asks what the data become (`_choose_destination`): points ->
+  VertexSet in Geology / Fluids / Background or point cloud (PCDom, DEMs and DOMs; proposed first
+  above 10000 points); lines -> PolyLine in Geology / Fluids / Background / Boundaries; surfaces ->
+  TriSurf in those four or DOM surface (TSDom). Quads/polygons are triangulated, unstructured grids
+  converted to polydata. Wells and cross-sections are not offered (they need their own data).
+  The file dialog and terminal say which data each format holds (VTK: also tetra meshes and
+  voxets). Files with no points (empty or damaged) are reported and skipped.
+  TEMPORARY: TSDom is not fully implemented; `abstract_view_vtk.py` and `view_map.py` show it as a
+  plain surface (TSDom in the PolyLine/TriSurf branch tuple) - remove when TSDom has its own branch.
+  View `closeEvent` no longer calls the non-existent `renderer.Finalize()`.
+  Test: `tests/selection/sel_import_conversion.py`.
 - Merge to multipart, weld and snap: inputs and outputs belong to one cross-section; only entities
   with the parent_uid of the last selected one are used (`same_parent=True`), others deselected.
 

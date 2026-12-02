@@ -41,6 +41,7 @@ from ..entities_factory import (
     VertexSet,
     PolyLine,
     TriSurf,
+    TSDom,
     XsVertexSet,
     XsPolyLine,
     DEM,
@@ -495,9 +496,8 @@ class ViewVTK(BaseView):
         (ii) closing the plotter for vtk windows."""
         self.enable_actions()
         self.disconnect_all_signals()
-        # To cleanly close the vtk plotter, the following line is needed. This is the only difference
-        # with the closeEvent() method in the BaseView() class.
-        self.plotter.renderer.Finalize()
+        # Close the vtk plotter (this also finalizes its render window; vtkRenderer has no Finalize).
+        # This is the only difference with the closeEvent() method in the BaseView() class.
         self.plotter.close()
         event.accept()
 
@@ -777,7 +777,9 @@ class ViewVTK(BaseView):
             self.print_terminal(f"no collection: {coll_name}")
             this_actor = None
         # Then plot the vtk object with proper options.
-        if isinstance(plot_entity, (PolyLine, TriSurf, XsPolyLine)) and not isinstance(
+        # TEMPORARY failsafe until DOM surfaces are implemented: a TSDom is shown as a plain
+        # surface, like a TriSurf (no texture). Remove TSDom from this tuple when it has its own branch.
+        if isinstance(plot_entity, (PolyLine, TriSurf, XsPolyLine, TSDom)) and not isinstance(
             plot_entity, WellTrace
         ):
             plot_rgb_option = None
