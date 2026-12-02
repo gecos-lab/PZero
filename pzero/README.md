@@ -99,7 +99,9 @@ PLY/OBJ/STL files (points, lines, surfaces only). Points, lines and surfaces are
 user chooses: points as VertexSet (Geology, Fluids, Background) or point cloud (PCDom, DEMs and
 DOMs; proposed first above 10000 points), lines as PolyLine (Geology, Fluids, Background,
 Boundaries), surfaces as TriSurf (same four collections) or DOM surface (TSDom). Quads and polygons
-are triangulated.
+are triangulated. DOM surfaces show point or cell properties and, with "RGB total", their true
+colours from a point (vertex) or cell (face) RGB / RGBA property, as point clouds do. Image
+textures of DOM surfaces are not implemented yet.
 
 When a project is opened, these names are renamed to the canonical ones in the entity metadata
 (`properties_names`), in the VTK point, cell and field arrays and in the property legend, and

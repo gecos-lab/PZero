@@ -175,8 +175,10 @@ Phase 4 follow-ups included in the same commit:
   converted to polydata. Wells and cross-sections are not offered (they need their own data).
   The file dialog and terminal say which data each format holds (VTK: also tetra meshes and
   voxets). Files with no points (empty or damaged) are reported and skipped.
-  TEMPORARY: TSDom is not fully implemented; `abstract_view_vtk.py` and `view_map.py` show it as a
-  plain surface (TSDom in the PolyLine/TriSurf branch tuple) - remove when TSDom has its own branch.
+  DOM surfaces (TSDom) have their own display (`ViewVTK.show_dom_surface`, 3D and map views): legend
+  colour, X/Y/Z, point or cell properties and components, and true colours ("RGB total") from a
+  point or cell RGB / RGBA property (uint8 0-255 or floats 0-1). Textures of DOM surfaces (e.g. OBJ
+  with an image texture; TCoords are kept) are left for the future. Test: `sel_dom_surface.py`.
   View `closeEvent` no longer calls the non-existent `renderer.Finalize()`.
   Test: `tests/selection/sel_import_conversion.py`.
 - Merge to multipart, weld and snap: inputs and outputs belong to one cross-section; only entities
@@ -300,7 +302,7 @@ Watch the PZero terminal and the console for tracebacks.
    cross-section; attitude import with negative dip or dip > 90 → overturned plane.
 8. Regression sweep: open/new project, close views; delete a selected entity; move an entity to
    another collection (stays selected); stereoplot lasso.
-9. Stereoplot: TriSurf / point cloud / fluid or boundary entity with Normals shown; overturned
+9. — PASSED 2026-12-02. Stereoplot: TriSurf / point cloud / fluid or boundary entity with Normals shown; overturned
    surface → hollow poles on the opposite side; lineations as triangles (upward hollow); a large
    point cloud → contours in its colour (change View > Contours-only threshold); Toggle poles / great
    circles; Calculate Normals on a point set adds it to the view; Planes, colour by

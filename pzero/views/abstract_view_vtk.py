@@ -357,6 +357,88 @@ class ViewVTK(BaseView):
         vtkMapper.SetResolveCoincidentTopologyPointOffsetParameter(-8.0)
         ViewVTK._coincident_topology_rendering_enabled = True
 
+    # Names of the colour property of DOM surfaces shown by "RGB total" (RGBA: alpha ignored).
+    DOM_SURFACE_RGB_NAMES = ("RGB", "RGBA")
+
+    def _dom_surface_scalars(self, plot_entity=None, show_property=None):
+        """Values to colour a DOM surface (TSDom) by: (values, rgb, preference). Properties can be
+        point or cell data (preference "point" or "cell"). "RGB total" (or a whole 3-component
+        property) gives true colours from the RGB / RGBA property: uint8 0-255, or floats 0-1 (floats
+        above 1 are taken as 0-255). A component, e.g. RGB[0], is shown with the legend colormap.
+        Values are None to show the legend colour."""
+        from numpy import clip as np_clip
+        from numpy import uint8 as np_uint8
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+
+        if show_property in (None, "", "none"):
+            return None, None, "point"
+        if show_property in ("X", "Y", "Z"):
+            return getattr(plot_entity, f"points_{show_property}"), None, "point"
+        index = None
+        if show_property == self.RGB_TOTAL_PROPERTY:
+            names = self.DOM_SURFACE_RGB_NAMES
+        elif show_property.endswith("]") and "[" in show_property:
+            names = (show_property[: show_property.index("[")],)
+            index = int(show_property[show_property.index("[") + 1 : -1])
+        else:
+            names = (show_property,)
+        for data, preference in (
+            (plot_entity.GetPointData(), "point"),
+            (plot_entity.GetCellData(), "cell"),
+        ):
+            for name in names:
+                array = data.GetArray(name) if data is not None else None
+                if array is None:
+                    continue
+                n_components = array.GetNumberOfComponents()
+                values = vtk_to_numpy(array).reshape(-1, n_components)
+                if index is not None:
+                    if index >= n_components:
+                        return None, None, "point"
+                    return values[:, index], None, preference
+                if n_components == 1:
+                    return values[:, 0], None, preference
+                if n_components >= 3 and (
+                    show_property == self.RGB_TOTAL_PROPERTY or n_components == 3
+                ):
+                    rgb = values[:, :3]
+                    if rgb.dtype != np_uint8 and rgb.size and rgb.max() > 1.0:
+                        rgb = np_clip(rgb, 0, 255).astype(np_uint8)
+                    return rgb, True, preference
+                return None, None, "point"
+        return None, None, "point"
+
+    def show_dom_surface(
+        self,
+        uid=None,
+        plot_entity=None,
+        color_RGB=None,
+        show_property=None,
+        show_property_title=None,
+        line_thick=None,
+        visible=None,
+        opacity=None,
+    ):
+        """Actor of a DOM surface (TSDom): legend colour, X/Y/Z, a point or cell property, or its
+        true colours ("RGB total"). Textures of DOM surfaces are not implemented yet."""
+        if plot_entity.GetNumberOfPoints() == 0:
+            return None
+        values, rgb, preference = self._dom_surface_scalars(plot_entity, show_property)
+        return self.plot_mesh(
+            uid=uid,
+            plot_entity=plot_entity,
+            color_RGB=color_RGB,
+            show_property=values,
+            color_bar_range=None,
+            show_property_title=show_property_title,
+            line_thick=line_thick,
+            plot_texture_option=False,
+            plot_rgb_option=rgb,
+            visible=visible,
+            opacity=opacity,
+            preference=preference,
+        )
+
     def _get_point_cloud_rgb_total(self, plot_entity):
         """Return a Nx3 RGB array for point-cloud rendering, if available.
 
@@ -784,9 +866,19 @@ class ViewVTK(BaseView):
             self.print_terminal(f"no collection: {coll_name}")
             this_actor = None
         # Then plot the vtk object with proper options.
-        # TEMPORARY failsafe until DOM surfaces are implemented: a TSDom is shown as a plain
-        # surface, like a TriSurf (no texture). Remove TSDom from this tuple when it has its own branch.
-        if isinstance(plot_entity, (PolyLine, TriSurf, XsPolyLine, TSDom)) and not isinstance(
+        if isinstance(plot_entity, TSDom):
+            # DOM surface: legend colour, X/Y/Z, point or cell property, or true colours (RGB total).
+            this_actor = self.show_dom_surface(
+                uid=uid,
+                plot_entity=plot_entity,
+                color_RGB=color_RGB,
+                show_property=show_property,
+                show_property_title=show_property_title,
+                line_thick=line_thick,
+                visible=visible,
+                opacity=opacity,
+            )
+        elif isinstance(plot_entity, (PolyLine, TriSurf, XsPolyLine)) and not isinstance(
             plot_entity, WellTrace
         ):
             plot_rgb_option = None

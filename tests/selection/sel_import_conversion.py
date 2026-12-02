@@ -192,7 +192,7 @@ check("damaged file: reported as containing no points, nothing imported, no ques
       not offered and any("contains no points" in t for t in terminal)
       and counts == [len(c.df) for c in (pw.geol_coll, pw.fluid_coll, pw.dom_coll)])
 
-# TSDom (not fully implemented): shown as a plain surface, without "actor with no class"
+# TSDom: shown in the views, without "actor with no class"
 from pzero.views.view_3d import View3D  # noqa: E402
 from pzero.views.view_map import ViewMap  # noqa: E402
 
@@ -203,7 +203,7 @@ for view_class in (View3D, ViewMap):
     for _ in range(3):
         app.processEvents()
     actor_row = view.actors_df.loc[view.actors_df["uid"] == tsdom_uid]
-    check(f"{view_class.__name__}: TSDom shown as a surface (temporary failsafe)",
+    check(f"{view_class.__name__}: TSDom shown",
           len(actor_row) == 1 and actor_row["actor"].values[0] is not None)
     view.close()
 check("no 'actor with no class' for TSDom", not any("no class" in t for t in terminal))

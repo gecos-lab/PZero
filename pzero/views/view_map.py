@@ -121,9 +121,19 @@ class ViewMap(View2D):
             self.print_terminal(f"no collection: {coll_name}")
             this_actor = None
         # Then plot the vtk object with proper options.
-        # TEMPORARY failsafe until DOM surfaces are implemented: a TSDom is shown as a plain
-        # surface, like a TriSurf (no texture). Remove TSDom from this tuple when it has its own branch.
-        if isinstance(plot_entity, (PolyLine, TriSurf, XsPolyLine, TSDom)) and not isinstance(
+        if isinstance(plot_entity, TSDom):
+            # DOM surface: legend colour, X/Y/Z, point or cell property, or true colours (RGB total).
+            this_actor = self.show_dom_surface(
+                uid=uid,
+                plot_entity=plot_entity,
+                color_RGB=color_RGB,
+                show_property=show_property,
+                show_property_title=show_property_title,
+                line_thick=line_thick,
+                visible=visible,
+                opacity=opacity,
+            )
+        elif isinstance(plot_entity, (PolyLine, TriSurf, XsPolyLine)) and not isinstance(
             plot_entity, WellTrace
         ):
             plot_rgb_option = None

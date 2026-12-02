@@ -383,6 +383,11 @@ class CustomTreeWidget(QTreeWidget):
                 getattr(self.collection, "collection_name", None) == "dom_coll"
                 and row.get("topology") == "PCDom"
             )
+            # DOM surfaces show their true colours from RGB or RGBA (point or cell data).
+            is_dom_surface = (
+                getattr(self.collection, "collection_name", None) == "dom_coll"
+                and row.get("topology") == "TSDom"
+            )
             for prop, prop_comp in zip(row[self.prop_label], row[self.prop_comp_label]):
                 if (
                     getattr(self.collection, "collection_name", None) == "boundary_coll"
@@ -396,7 +401,10 @@ class CustomTreeWidget(QTreeWidget):
                         # Images show a whole (e.g. RGB) property as texture: list it too.
                         property_combo.addItem(prop)
                         property_combo.setItemData(property_combo.count() - 1, prop)
-                    if is_dom_point_cloud and prop == "RGB" and prop_comp >= 3:
+                    if prop_comp >= 3 and (
+                        (is_dom_point_cloud and prop == "RGB")
+                        or (is_dom_surface and prop in ("RGB", "RGBA"))
+                    ):
                         rgb_total = "RGB total"
                         if property_combo.findText(rgb_total) < 0:
                             property_combo.addItem(rgb_total)
