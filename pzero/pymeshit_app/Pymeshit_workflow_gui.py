@@ -167,250 +167,6 @@ except ImportError as e:
 from scipy.interpolate import griddata
 
 
-def extend_surface_points(points: np.ndarray, extension_factor: float) -> np.ndarray:
-    """
-    Radially extend a surface mesh within its best-fit plane.
-
-    The function keeps the coordinate along the surface normal unchanged and scales the
-    two in-plane components around the centroid. This emulates growing the surface
-    footprint without altering its thickness.
-
-    Parameters
-    ----------
-    points : np.ndarray
-        Nx3 array of vertices that describe the surface.
-    extension_factor : float
-        Fractional growth applied to the in-plane directions (0.1 = 10%).
-
-    Returns
-    -------
-    np.ndarray
-        Extended copy of the input vertices. The original array is not modified.
-    """
-    if points is None:
-        return points
-    if extension_factor <= 0.0:
-        return np.asarray(points, dtype=float).copy()
-
-    pts = np.asarray(points, dtype=float)
-    if pts.ndim != 2 or pts.shape[0] < 3:
-        return pts.copy()
-
-    centroid = pts.mean(axis=0)
-    centered = pts - centroid
-
-    # Degenerate surfaces (all points coincident) cannot be extended meaningfully
-    if np.linalg.norm(centered) < 1e-12:
-        return pts.copy()
-
-    try:
-        _, _, vh = np.linalg.svd(centered, full_matrices=False)
-    except np.linalg.LinAlgError:
-        logger.warning("Surface extension skipped: SVD failed.", exc_info=True)
-        return pts.copy()
-
-    if vh.shape[0] < 3:
-        return pts.copy()
-
-    axis_u, axis_v, normal = vh[0], vh[1], vh[2]
-    scale = 1.0 + extension_factor
-
-    extended = np.empty_like(pts)
-    for idx, vec in enumerate(centered):
-        u = np.dot(vec, axis_u)
-        v = np.dot(vec, axis_v)
-        w = np.dot(vec, normal)
-        extended[idx] = centroid + axis_u * u * scale + axis_v * v * scale + normal * w
-
-    return extended
-
-
-def extend_border_strip_points(
-    points: np.ndarray,
-    extension_factor: float,
-    triangles: Optional[np.ndarray] = None,
-) -> np.ndarray:
-    """
-    Extend a split border strip past its two cut ends.
-
-    Split tube borders must overlap their neighbouring strips at the corner
-    cuts. A radial best-fit-plane extension can pull the cut edges apart, so
-    this grows only the two end columns along the strip's footprint direction.
-    """
-    if points is None:
-        return points
-    if extension_factor <= 0.0:
-        return np.asarray(points, dtype=float).copy()
-
-    pts = np.asarray(points, dtype=float)
-    if pts.ndim != 2 or pts.shape[1] < 3 or pts.shape[0] < 4:
-        return extend_surface_points(pts, extension_factor)
-
-    unique_xy, vertex_column_ids = np.unique(
-        np.round(pts[:, :2], decimals=6),
-        axis=0,
-        return_inverse=True,
-    )
-    if len(unique_xy) < 2:
-        return pts.copy()
-
-    path_columns = []
-    if triangles is not None:
-        path_columns = _trace_open_xy_column_path(
-            vertex_column_ids, unique_xy, triangles
-        )
-    if not path_columns:
-        path_columns = _pca_order_xy_columns(unique_xy)
-    if len(path_columns) < 2:
-        return extend_surface_points(pts, extension_factor)
-
-    path_xy = unique_xy[path_columns]
-    segment_lengths = np.linalg.norm(np.diff(path_xy, axis=0), axis=1)
-    total_length = float(np.sum(segment_lengths))
-    if total_length <= 0.0:
-        return pts.copy()
-
-    start_tangent = _path_end_tangent(path_xy, from_start=True)
-    end_tangent = _path_end_tangent(path_xy, from_start=False)
-    if start_tangent is None or end_tangent is None:
-        return extend_surface_points(pts, extension_factor)
-
-    extension_distance = 0.5 * float(extension_factor) * total_length
-    extended = pts.copy()
-    start_column = int(path_columns[0])
-    end_column = int(path_columns[-1])
-    extended[vertex_column_ids == start_column, :2] -= (
-        start_tangent * extension_distance
-    )
-    extended[vertex_column_ids == end_column, :2] += end_tangent * extension_distance
-    return extended
-
-
-def _trace_open_xy_column_path(
-    vertex_column_ids: np.ndarray,
-    unique_xy: np.ndarray,
-    triangles: np.ndarray,
-) -> List[int]:
-    """Trace the open XY column path for one split tube strip."""
-    try:
-        triangles = np.asarray(triangles, dtype=np.int32)
-    except Exception:
-        return []
-    if triangles.ndim != 2 or triangles.shape[0] == 0 or triangles.shape[1] < 3:
-        return []
-
-    adjacency: Dict[int, set] = {}
-    for tri in triangles[:, :3]:
-        columns = sorted({int(vertex_column_ids[int(point_id)]) for point_id in tri})
-        if len(columns) != 2:
-            continue
-        a, b = columns
-        adjacency.setdefault(a, set()).add(b)
-        adjacency.setdefault(b, set()).add(a)
-
-    endpoints = [
-        column for column, neighbours in adjacency.items() if len(neighbours) == 1
-    ]
-    if len(endpoints) != 2:
-        return []
-    if any(len(neighbours) > 2 for neighbours in adjacency.values()):
-        return []
-
-    start = min(endpoints, key=lambda idx: (unique_xy[idx, 0], unique_xy[idx, 1]))
-    path = [start]
-    previous = None
-    current = start
-    while True:
-        next_candidates = [idx for idx in adjacency[current] if idx != previous]
-        if not next_candidates:
-            break
-        next_idx = next_candidates[0]
-        path.append(next_idx)
-        previous, current = current, next_idx
-        if current in endpoints and current != start:
-            break
-        if len(path) > len(adjacency):
-            return []
-
-    return path if len(path) == len(adjacency) else []
-
-
-def _pca_order_xy_columns(unique_xy: np.ndarray) -> List[int]:
-    """Fallback ordering for boundary-only points without triangle connectivity."""
-    centered = unique_xy - np.mean(unique_xy, axis=0)
-    try:
-        _u, _s, vh = np.linalg.svd(centered, full_matrices=False)
-    except np.linalg.LinAlgError:
-        return []
-    if vh.shape[0] == 0:
-        return []
-    projections = centered @ vh[0]
-    return [int(idx) for idx in np.argsort(projections)]
-
-
-def _path_end_tangent(path_xy: np.ndarray, from_start: bool) -> Optional[np.ndarray]:
-    """Return a stable unit tangent at one end of a footprint path."""
-    if len(path_xy) < 2:
-        return None
-    indices = range(1, len(path_xy)) if from_start else range(len(path_xy) - 2, -1, -1)
-    origin = path_xy[0] if from_start else path_xy[-1]
-    for idx in indices:
-        vector = path_xy[idx] - origin if from_start else origin - path_xy[idx]
-        length = float(np.linalg.norm(vector))
-        if length > 0.0:
-            return vector / length
-    return None
-
-
-def _polyline_extension_mode_for_role(role: Optional[str]) -> str:
-    """Choose how a polyline grows based on its geological role."""
-    normalized = str(role or "").strip().lower()
-    if not normalized:
-        return "horizontal"
-    if "fault" in normalized or normalized == "tectonic":
-        return "vertical"
-    return "horizontal"
-
-
-def extend_polyline_points(
-    points: np.ndarray,
-    extension_factor: float,
-    role: Optional[str] = None,
-) -> np.ndarray:
-    """
-    Extend a polyline according to its role.
-
-    Fault-like polylines are extended vertically by scaling only Z around the
-    centroid. Tops and all other polylines default to horizontal growth by
-    scaling only X/Y around the centroid.
-    """
-    if points is None:
-        return points
-    if extension_factor <= 0.0:
-        return np.asarray(points, dtype=float).copy()
-
-    pts = np.asarray(points, dtype=float)
-    if pts.ndim != 2 or pts.shape[1] != 3 or pts.shape[0] < 2:
-        return pts.copy()
-
-    centroid = pts.mean(axis=0)
-    centered = pts - centroid
-    if np.linalg.norm(centered) < 1e-12:
-        return pts.copy()
-
-    scale = 1.0 + extension_factor
-    extended = pts.copy()
-    mode = _polyline_extension_mode_for_role(role)
-
-    if mode == "vertical":
-        extended[:, 2] = centroid[2] + centered[:, 2] * scale
-    else:
-        extended[:, 0] = centroid[0] + centered[:, 0] * scale
-        extended[:, 1] = centroid[1] + centered[:, 1] * scale
-
-    return extended
-
-
 def _constraint_point_xyz(point) -> Optional[np.ndarray]:
     """Return an XYZ numpy array for list-like or Vector3D-like constraint points."""
     try:
@@ -2353,9 +2109,8 @@ class MeshItWorkflowGUI(QWidget):
         self.pzero_bridge = None
         self._pending_pzero_bridge = pzero_bridge
         self.piecewise_structural_complex = PiecewiseStructuralComplex(self)
-        self.border_extension_factor = (
-            0.2  # Extension factor for boundary faces from PZero (20% default)
-        )
+        # Boundary dilation iterations for boundary faces from PZero (1 unit each).
+        self.border_dilation_iterations = 10
         self.vertical_exaggeration = 1.0
         self.show_surface_labels = False
         self.load_points_point_size = 8.0
@@ -5128,25 +4883,26 @@ class MeshItWorkflowGUI(QWidget):
         self.load_from_pzero_btn.setEnabled(bridge_ready)
         file_layout.addWidget(self.load_from_pzero_btn)
 
-        # Border extension factor control for PZero boundary faces
+        # Boundary dilation control for PZero boundary faces
         border_ext_layout = QHBoxLayout()
-        border_ext_label = QLabel("Border Extension:")
+        border_ext_label = QLabel("Boundary Dilation:")
         border_ext_label.setToolTip(
-            "Extend boundary faces by this factor to ensure proper intersection.\nIncrease if intersection lines are incomplete (default: 0.2 = 20%)"
+            "Grow boundary faces outward in their own plane by boundary dilation\n"
+            "to ensure proper intersection. Each iteration adds 1 unit.\n"
+            "Increase if intersection lines are incomplete."
         )
-        self.border_extension_input = QDoubleSpinBox()
-        self.border_extension_input.setRange(0.0, 2.0)
-        self.border_extension_input.setSingleStep(0.05)
-        self.border_extension_input.setDecimals(2)
-        self.border_extension_input.setValue(self.border_extension_factor)
-        self.border_extension_input.setToolTip(
-            "Factor by which to extend border faces (0.2 = 20% extension)"
+        self.border_dilation_input = QSpinBox()
+        self.border_dilation_input.setRange(0, 1_000_000)
+        self.border_dilation_input.setValue(self.border_dilation_iterations)
+        self.border_dilation_input.setSuffix(" iter")
+        self.border_dilation_input.setToolTip(
+            "Boundary dilation iterations for border faces (1 unit per iteration)"
         )
-        self.border_extension_input.valueChanged.connect(
-            self._on_border_extension_changed
+        self.border_dilation_input.valueChanged.connect(
+            self._on_border_dilation_changed
         )
         border_ext_layout.addWidget(border_ext_label)
-        border_ext_layout.addWidget(self.border_extension_input)
+        border_ext_layout.addWidget(self.border_dilation_input)
         border_ext_layout.addStretch()
         file_layout.addLayout(border_ext_layout)
 
@@ -15518,10 +15274,10 @@ segmentation, triangulation, and visualization.
                 "Connected to PZero - drag entities to Datasets table"
             )
 
-    def _on_border_extension_changed(self, value: float):
-        """Update border extension factor when user changes the value."""
-        self.border_extension_factor = value
-        logger.info(f"Border extension factor updated to: {value:.2f}")
+    def _on_border_dilation_changed(self, value: int):
+        """Update border dilation iterations when user changes the value."""
+        self.border_dilation_iterations = int(value)
+        logger.info(f"Border dilation iterations updated to: {value}")
 
     def _on_vertical_exaggeration_changed(self, value: float):
         """Apply a global display-only vertical exaggeration to all 3D views."""
@@ -15543,12 +15299,12 @@ segmentation, triangulation, and visualization.
             self._update_visualization()
 
     def _on_dataset_options_changed(
-        self, index: int, extension_factor: float, as_points: bool
+        self, index: int, dilation_iterations: int, as_points: bool
     ):
         """Handle options change for a dataset (for future use with reload)."""
         # Currently just log the change
         logger.info(
-            f"Dataset {index} options changed: extend={extension_factor}, as_points={as_points}"
+            f"Dataset {index} options changed: dilation={dilation_iterations}, as_points={as_points}"
         )
 
     def _on_load_pending_datasets(self):
@@ -15647,29 +15403,19 @@ segmentation, triangulation, and visualization.
         vertices,
         triangles,
         boundary_hull,
-        extension_factor: float = 0.0,
+        dilation_iterations: int = 0,
         dataset_name: Optional[str] = None,
         split_from_trisurf: bool = False,
         split_face_count: int = 0,
     ) -> bool:
-        """Append one PZero TriSurf face/component as a PyMeshIt dataset."""
+        """Append one PZero TriSurf face/component as a PyMeshIt dataset.
+
+        The geometry is already grown by the bridge; ``dilation_iterations``
+        is only recorded on the dataset."""
         vertices = np.asarray(vertices, dtype=float)
         triangles = np.asarray(triangles, dtype=np.int32)
         if vertices.size == 0 or triangles.size == 0:
             return False
-
-        use_border_strip_extension = (
-            split_from_trisurf and self._record_is_border_like_trisurf(record)
-        )
-        if extension_factor > 0.0:
-            if use_border_strip_extension:
-                vertices = extend_border_strip_points(
-                    vertices,
-                    extension_factor,
-                    triangles=triangles,
-                )
-            else:
-                vertices = extend_surface_points(vertices, extension_factor)
 
         dataset = {
             "name": self._make_unique_dataset_name(dataset_name or record.name),
@@ -15697,25 +15443,14 @@ segmentation, triangulation, and visualization.
                 dataset["split_face_count"] = int(split_face_count)
             except (TypeError, ValueError):
                 pass
-        if extension_factor > 0.0:
-            dataset["extension_factor"] = extension_factor
-            dataset["surface_extension_factor"] = extension_factor
+        if dilation_iterations > 0:
+            dataset["dilation_iterations"] = dilation_iterations
 
         boundary_points_for_dataset = boundary_hull
         if (
             boundary_points_for_dataset is not None
             and len(boundary_points_for_dataset) > 0
         ):
-            if extension_factor > 0.0:
-                if use_border_strip_extension:
-                    boundary_points_for_dataset = extend_border_strip_points(
-                        boundary_points_for_dataset,
-                        extension_factor,
-                    )
-                else:
-                    boundary_points_for_dataset = extend_surface_points(
-                        boundary_points_for_dataset, extension_factor
-                    )
             dataset["imported_boundary_points"] = np.asarray(
                 boundary_points_for_dataset, dtype=float
             )
@@ -15754,17 +15489,6 @@ segmentation, triangulation, and visualization.
         return True
 
     @staticmethod
-    def _record_is_border_like_trisurf(record) -> bool:
-        """Return True for geology TriSurfs that look like imported borders."""
-        if getattr(record, "topology", None) != "TriSurf":
-            return False
-        text = " ".join(
-            str(getattr(record, attr, "") or "").casefold()
-            for attr in ("name", "role", "feature")
-        )
-        return any(token in text for token in ("border", "boundary", "outer", "tube"))
-
-    @staticmethod
     def _dataset_pzero_metadata(dataset: dict) -> Dict[str, Any]:
         """Return PZero identity fields that should survive PyMeshIt workflow steps."""
         dataset = dataset or {}
@@ -15786,15 +15510,15 @@ segmentation, triangulation, and visualization.
         Parameters
         ----------
         records : List[Tuple[PZeroEntityRecord, bool, float, bool, int]]
-            Tuples containing (record, load_as_points, extension_factor,
+            Tuples containing (record, load_as_points, dilation_iterations,
             split_faces, split_face_count). Older tuples without split options
-            are still accepted.
+            are still accepted. Geometry grows 1 unit per dilation iteration.
         """
         loaded = 0
         skipped = 0
 
         for record_tuple in records:
-            extension_factor = 0.0
+            dilation_iterations = 0
             split_faces = False
             split_face_count = 4
 
@@ -15804,14 +15528,16 @@ segmentation, triangulation, and visualization.
                     (
                         record,
                         load_as_points,
-                        extension_factor,
+                        dilation_iterations,
                         split_faces,
                         split_face_count,
                     ) = record_tuple[:5]
                 elif tuple_len == 4:
-                    record, load_as_points, extension_factor, split_faces = record_tuple
+                    record, load_as_points, dilation_iterations, split_faces = (
+                        record_tuple
+                    )
                 elif tuple_len == 3:
-                    record, load_as_points, extension_factor = record_tuple
+                    record, load_as_points, dilation_iterations = record_tuple
                 elif tuple_len == 2:
                     record, load_as_points = record_tuple
                 elif tuple_len == 1:
@@ -15831,10 +15557,9 @@ segmentation, triangulation, and visualization.
                 load_as_points = False
 
             try:
-                extension_factor = float(extension_factor)
+                dilation_iterations = max(0, int(dilation_iterations))
             except (TypeError, ValueError):
-                extension_factor = 0.0
-            extension_factor = max(0.0, extension_factor)
+                dilation_iterations = 0
 
             try:
                 split_face_count = int(split_face_count)
@@ -15856,6 +15581,7 @@ segmentation, triangulation, and visualization.
                         record.collection_key,
                         record.uid,
                         target_face_count=split_face_count,
+                        dilation_iterations=dilation_iterations,
                     )
                     if not components:
                         logger.warning(
@@ -15876,7 +15602,7 @@ segmentation, triangulation, and visualization.
                             vertices,
                             triangles,
                             boundary_hull,
-                            extension_factor=extension_factor,
+                            dilation_iterations=dilation_iterations,
                             dataset_name=face_name,
                             split_from_trisurf=True,
                             split_face_count=split_face_count,
@@ -15897,11 +15623,10 @@ segmentation, triangulation, and visualization.
 
                 elif is_trisurf and not load_as_points:
                     # For TriSurf: extract triangles and boundary edges directly
-                    tri_data = self.pzero_bridge.load_triangles(
-                        record.collection_key, record.uid
-                    )
-                    boundary_hull = self.pzero_bridge.load_boundary_edges(
-                        record.collection_key, record.uid
+                    tri_data = self.pzero_bridge.load_trisurf(
+                        record.collection_key,
+                        record.uid,
+                        dilation_iterations=dilation_iterations,
                     )
 
                     if tri_data is None:
@@ -15913,13 +15638,13 @@ segmentation, triangulation, and visualization.
                         skipped += 1
                         continue
 
-                    vertices, triangles = tri_data
+                    vertices, triangles, boundary_hull = tri_data
                     if self._append_imported_trisurf_dataset(
                         record,
                         vertices,
                         triangles,
                         boundary_hull,
-                        extension_factor=extension_factor,
+                        dilation_iterations=dilation_iterations,
                     ):
                         loaded += 1
                         logger.info(
@@ -15936,15 +15661,12 @@ segmentation, triangulation, and visualization.
                     points = self.pzero_bridge.load_points(
                         record.collection_key,
                         record.uid,
-                        extension_factor=self.border_extension_factor,
+                        dilation_iterations=dilation_iterations,
                     )
 
                     if points is None or len(points) == 0:
                         skipped += 1
                         continue
-
-                    if extension_factor > 0.0:
-                        points = extend_surface_points(points, extension_factor)
 
                     dataset_name = self._make_unique_dataset_name(record.name)
                     dataset = {
@@ -15963,9 +15685,8 @@ segmentation, triangulation, and visualization.
                         "scenario": getattr(record, "scenario", ""),
                         "loaded_as_points": True,
                     }
-                    if extension_factor > 0.0:
-                        dataset["extension_factor"] = extension_factor
-                        dataset["surface_extension_factor"] = extension_factor
+                    if dilation_iterations > 0:
+                        dataset["dilation_iterations"] = dilation_iterations
                     self.datasets.append(dataset)
                     loaded += 1
                     logger.info(
@@ -15984,25 +15705,18 @@ segmentation, triangulation, and visualization.
                             record.collection_key,
                             record.uid,
                             face_id=face_id,
-                            extension_factor=self.border_extension_factor,
+                            dilation_iterations=self.border_dilation_iterations,
                         )
                     else:
                         points = self.pzero_bridge.load_points(
                             record.collection_key,
                             record.uid,
-                            extension_factor=self.border_extension_factor,
+                            dilation_iterations=dilation_iterations,
                         )
 
                     if points is None or len(points) == 0:
                         skipped += 1
                         continue
-
-                    if is_polyline and extension_factor > 0.0:
-                        points = extend_polyline_points(
-                            points,
-                            extension_factor,
-                            role=record_role,
-                        )
 
                     dataset_name = self._make_unique_dataset_name(record.name)
                     dataset = {
@@ -16021,21 +15735,19 @@ segmentation, triangulation, and visualization.
                         "scenario": getattr(record, "scenario", ""),
                         "loaded_as_points": bool(load_as_points),
                     }
-                    if extension_factor > 0.0:
-                        dataset["extension_factor"] = extension_factor
-                        dataset["surface_extension_factor"] = extension_factor
+                    if dilation_iterations > 0:
+                        dataset["dilation_iterations"] = dilation_iterations
                     self.datasets.append(dataset)
                     loaded += 1
                     if is_polyline:
-                        extension_mode = _polyline_extension_mode_for_role(record_role)
                         logger.info(
                             "Loaded PolyLine %s as %s: %d points%s",
                             record.name,
                             "XYZ points" if load_as_points else "WELL",
                             len(points),
                             (
-                                f" ({extension_mode} extension {extension_factor:.2f})"
-                                if extension_factor > 0.0
+                                f" (ends extended {dilation_iterations} units)"
+                                if dilation_iterations > 0
                                 else ""
                             ),
                         )
@@ -33242,19 +32954,41 @@ segmentation, triangulation, and visualization.
 PZERO_ENTITY_MIME_TYPE = "application/x-pzero-entity"
 
 
+def _dilation_iterations_spinbox(parent=None) -> QSpinBox:
+    """Spinbox for PZero import growth: 1 unit per iteration, 0 = none."""
+    spinbox = QSpinBox(parent)
+    spinbox.setRange(0, 1_000_000)
+    spinbox.setValue(0)
+    return spinbox
+
+
+def _dilation_tooltip(topology: str) -> str:
+    if topology == "TriSurf":
+        return (
+            "Boundary dilation iterations: grow every open edge of this surface "
+            "outward in its own plane by 1 unit per iteration."
+        )
+    if topology in {"PolyLine", "XsPolyLine"}:
+        return (
+            "Extend both ends of this polyline along its end directions "
+            "by 1 unit per iteration."
+        )
+    return "Dilation applies only to TriSurf and PolyLine imports."
+
+
 class PZeroUnifiedDatasetTable(QTreeWidget):
     """
     Unified table that shows both loaded datasets and accepts drops from PZero.
 
-    Each row shows: Name, Type, Extension Factor, As Points, Split Faces, Split Count, Status
+    Each row shows: Name, Type, Dilation, As Points, Split Faces, Split Count, Status
     Drag-drop from PZero adds items as "Pending" which can then be loaded.
     """
 
     # Signals
     dataset_selection_changed = Signal(int)  # dataset index
     dataset_options_changed = Signal(
-        int, float, bool
-    )  # index, extension_factor, as_points
+        int, int, bool
+    )  # index, dilation_iterations, as_points
     load_requested = Signal()  # request to load pending datasets
 
     # Column indices
@@ -33277,7 +33011,7 @@ class PZeroUnifiedDatasetTable(QTreeWidget):
             [
                 "Name",
                 "Type",
-                "Extend",
+                "Dilate",
                 "As Points",
                 "Split Faces",
                 "Split Count",
@@ -33429,20 +33163,9 @@ class PZeroUnifiedDatasetTable(QTreeWidget):
 
         self.addTopLevelItem(item)
 
-        # Add Extension Factor spinbox
+        # Add dilation iterations spinbox
         supports_split_faces = self._supports_split_faces(record)
-        default_extension = 0.0
-        if supports_split_faces and self._record_is_border_like_trisurf(record):
-            default_extension = float(
-                getattr(self._parent_gui, "border_extension_factor", 0.2)
-            )
-
-        extend_spin = QDoubleSpinBox()
-        extend_spin.setRange(0.0, 1.0)
-        extend_spin.setSingleStep(0.05)
-        extend_spin.setDecimals(2)
-        extend_spin.setValue(default_extension)
-        extend_spin.setToolTip("Extension factor (0.2 = 20% extension)")
+        extend_spin = _dilation_iterations_spinbox()
         self.setItemWidget(item, self.COL_EXTEND, extend_spin)
 
         # Add "As Points" checkbox
@@ -33489,22 +33212,7 @@ class PZeroUnifiedDatasetTable(QTreeWidget):
 
         supports_extension = record.topology in {"TriSurf", "PolyLine", "XsPolyLine"}
         extend_spin.setEnabled(supports_extension)
-        if record.topology == "TriSurf":
-            extend_spin.setToolTip(
-                "Extend this surface footprint by the selected factor (0.2 = 20%)."
-            )
-        elif record.topology in {"PolyLine", "XsPolyLine"}:
-            extension_mode = _polyline_extension_mode_for_role(
-                getattr(record, "role", "")
-            )
-            extend_spin.setToolTip(
-                "Extend this polyline by the selected factor. "
-                f"{extension_mode.capitalize()} extension is chosen from its role."
-            )
-        else:
-            extend_spin.setToolTip(
-                "Geometry extension applies only to TriSurf and PolyLine imports."
-            )
+        extend_spin.setToolTip(_dilation_tooltip(record.topology))
 
         # Store reference to pending item
         self._pending_items.append(
@@ -33537,17 +33245,6 @@ class PZeroUnifiedDatasetTable(QTreeWidget):
         )
 
     @staticmethod
-    def _record_is_border_like_trisurf(record) -> bool:
-        """Return True for geology TriSurfs that look like imported borders."""
-        if getattr(record, "topology", None) != "TriSurf":
-            return False
-        text = " ".join(
-            str(getattr(record, attr, "") or "").casefold()
-            for attr in ("name", "role", "feature")
-        )
-        return any(token in text for token in ("border", "boundary", "outer", "tube"))
-
-    @staticmethod
     def _as_points_tooltip(record) -> str:
         """Build a tooltip for the point-import checkbox."""
         if record.topology == "TriSurf":
@@ -33577,11 +33274,8 @@ class PZeroUnifiedDatasetTable(QTreeWidget):
 
         self.addTopLevelItem(item)
 
-        # For loaded items, show read-only extension factor
-        ext_factor = dataset.get(
-            "extension_factor", dataset.get("surface_extension_factor", 0.0)
-        )
-        item.setText(self.COL_EXTEND, f"{ext_factor:.2f}")
+        # For loaded items, show read-only dilation iterations
+        item.setText(self.COL_EXTEND, str(dataset.get("dilation_iterations", 0)))
 
         # Show if loaded as points
         if dataset.get("loaded_as_points", False):
@@ -33607,7 +33301,7 @@ class PZeroUnifiedDatasetTable(QTreeWidget):
         records = []
         for pending in self._pending_items:
             record = pending["record"]
-            extend_factor = pending["extend_spin"].value()
+            dilation_iterations = pending["extend_spin"].value()
             as_points = pending["as_points_cb"].isChecked()
             split_faces = (
                 pending.get("split_faces_cb") is not None
@@ -33618,7 +33312,7 @@ class PZeroUnifiedDatasetTable(QTreeWidget):
                 split_count_spin.value() if split_count_spin is not None else 4
             )
             records.append(
-                (record, as_points, extend_factor, split_faces, split_face_count)
+                (record, as_points, dilation_iterations, split_faces, split_face_count)
             )
         return records
 
@@ -33691,10 +33385,9 @@ class PZeroUnifiedDatasetTable(QTreeWidget):
                     item.setForeground(
                         self.COL_NAME, QColor(dataset.get("color", "#000000"))
                     )
-                    ext_factor = dataset.get(
-                        "extension_factor", dataset.get("surface_extension_factor", 0.0)
+                    item.setText(
+                        self.COL_EXTEND, str(dataset.get("dilation_iterations", 0))
                     )
-                    item.setText(self.COL_EXTEND, f"{ext_factor:.2f}")
                     item.setText(
                         self.COL_AS_POINTS,
                         "Yes" if dataset.get("loaded_as_points", False) else "-",
@@ -33893,8 +33586,8 @@ class PZeroEntitySelectionDialog(QDialog):
 
     def _snapshot_options(
         self,
-    ) -> Dict[Tuple[str, str, int], Tuple[bool, bool, bool, int, float]]:
-        """Remember checked/as-points/split/extension state before rebuilding."""
+    ) -> Dict[Tuple[str, str, int], Tuple[bool, bool, bool, int, int]]:
+        """Remember checked/as-points/split/dilation state before rebuilding."""
         snapshot = {}
         for child in self._iter_record_items():
             record = child.data(0, Qt.UserRole)
@@ -33921,10 +33614,10 @@ class PZeroEntitySelectionDialog(QDialog):
                     else 4
                 ),
                 (
-                    float(extension_widget.value())
+                    int(extension_widget.value())
                     if extension_widget is not None
-                    and isinstance(extension_widget, QDoubleSpinBox)
-                    else 0.0
+                    and isinstance(extension_widget, QSpinBox)
+                    else 0
                 ),
             )
         return snapshot
@@ -34037,17 +33730,17 @@ class PZeroEntitySelectionDialog(QDialog):
         supports_extension = record.topology in {"TriSurf", "PolyLine", "XsPolyLine"}
         supports_as_points = self._supports_as_points(record)
         supports_split_faces = self._supports_split_faces(record)
-        options = saved_options or (False, False, False, 4, 0.0)
+        options = saved_options or (False, False, False, 4, 0)
         if len(options) >= 5:
             (
                 _checked,
                 load_as_points,
                 split_faces,
                 split_face_count,
-                extension_factor,
+                dilation_iterations,
             ) = options[:5]
         else:
-            _checked, load_as_points, split_faces, extension_factor = options
+            _checked, load_as_points, split_faces, dilation_iterations = options
             split_face_count = 4
 
         if supports_as_points:
@@ -34087,31 +33780,12 @@ class PZeroEntitySelectionDialog(QDialog):
             child.setText(self.COL_SPLIT_COUNT, "-")
 
         if supports_extension:
-            spinbox = QDoubleSpinBox(self.tree)
-            spinbox.setDecimals(2)
-            spinbox.setRange(0.0, 1.0)
-            spinbox.setSingleStep(0.05)
-            if (
-                saved_options is None
-                and supports_split_faces
-                and self._record_is_border_like_trisurf(record)
-            ):
-                extension_factor = float(
-                    getattr(self.parent(), "border_extension_factor", 0.2)
-                )
-            spinbox.setValue(extension_factor)
-            if record.topology == "TriSurf":
-                spinbox.setToolTip(
-                    "Extend this surface footprint by the selected factor (0.2 = 20%)."
-                )
-            else:
-                extension_mode = _polyline_extension_mode_for_role(
-                    getattr(record, "role", "")
-                )
-                spinbox.setToolTip(
-                    "Extend this polyline by the selected factor. "
-                    f"{extension_mode.capitalize()} extension is chosen from its role."
-                )
+            spinbox = _dilation_iterations_spinbox(self.tree)
+            try:
+                spinbox.setValue(int(dilation_iterations))
+            except (TypeError, ValueError):
+                spinbox.setValue(0)
+            spinbox.setToolTip(_dilation_tooltip(record.topology))
             spinbox.setKeyboardTracking(False)
             spinbox.show()
             self.tree.setItemWidget(child, self.COL_EXTEND, spinbox)
@@ -34188,17 +33862,6 @@ class PZeroEntitySelectionDialog(QDialog):
         )
 
     @staticmethod
-    def _record_is_border_like_trisurf(record) -> bool:
-        """Return True for geology TriSurfs that look like imported borders."""
-        if getattr(record, "topology", None) != "TriSurf":
-            return False
-        text = " ".join(
-            str(getattr(record, attr, "") or "").casefold()
-            for attr in ("name", "role", "feature")
-        )
-        return any(token in text for token in ("border", "boundary", "outer", "tube"))
-
-    @staticmethod
     def _as_points_tooltip(record) -> str:
         """Tooltip text for the advanced import checkbox."""
         if record.topology == "TriSurf":
@@ -34213,11 +33876,11 @@ class PZeroEntitySelectionDialog(QDialog):
 
         Returns
         -------
-        List[Tuple[PZeroEntityRecord, bool, float, bool, int]]
-            Tuples of (record, load_as_points, extension_factor, split_faces,
+        List[Tuple[PZeroEntityRecord, bool, int, bool, int]]
+            Tuples of (record, load_as_points, dilation_iterations, split_faces,
             split_face_count).
-            extension_factor equals the per-geometry extend factor selected in
-            the table (0.0 if not applicable).
+            dilation_iterations equals the per-geometry dilation selected in
+            the table (0 if not applicable), 1 unit of growth per iteration.
         """
         selections = []
         for index in range(self.tree.topLevelItemCount()):
@@ -34248,16 +33911,16 @@ class PZeroEntitySelectionDialog(QDialog):
                     ):
                         split_face_count = split_count_widget.value()
                     extension_widget = self.tree.itemWidget(child, self.COL_EXTEND)
-                    extension_factor = 0.0
+                    dilation_iterations = 0
                     if extension_widget is not None and isinstance(
-                        extension_widget, QDoubleSpinBox
+                        extension_widget, QSpinBox
                     ):
-                        extension_factor = extension_widget.value()
+                        dilation_iterations = extension_widget.value()
                     selections.append(
                         (
                             record,
                             load_as_points,
-                            extension_factor,
+                            dilation_iterations,
                             split_faces,
                             split_face_count,
                         )

@@ -87,7 +87,11 @@ from ..helpers.helper_dialogs import (
     progress_dialog,
 )
 from ..helpers.helper_functions import best_fitting_plane, gen_frame, freeze_gui_off
-from ..helpers.extend_surface import extend_geology_entity
+from ..helpers.extend_surface import (
+    direction_from_trend_plunge,
+    extend_geology_entity,
+    mean_attitude,
+)
 from ..properties_manager import _get_collection_property_datasets
 from ..collections.geological_collection import GeologicalCollection
 from ..entities_factory import PolyData, Attitude, PolyLine, TriSurf, Seismics
@@ -4103,12 +4107,6 @@ class View3D(ViewVTK):
         )
         return max(float(np_linalg.norm(size)) * 0.1, 0.001)
 
-    @staticmethod
-    def _default_extension_vector(vtk_obj, topology, role):
-        if topology == "TriSurf" and role == "fault":
-            return np_array([0.0, 0.0, 1.0])
-        return np_array([1.0, 0.0, 0.0])
-
     def _build_extended_geology_entity(
         self, vtk_obj, topology, direction, distance, side
     ):
@@ -4172,101 +4170,130 @@ class View3D(ViewVTK):
                 pass
 
         default_distance = self._default_extension_distance(vtk_obj=vtk_obj)
-        default_vector = (
-            self._default_extension_vector(
-                vtk_obj=vtk_obj, topology=topology, role=role
-            )
-            * default_distance
-        )
-        vector_limit = max(default_distance * 20.0, 10.0)
+        attitude = mean_attitude(vtk_obj, topology)
+        is_surface = topology == "TriSurf"
 
         dialog = QDialog(self)
         dialog.setModal(False)
         dialog.setWindowTitle("Extend surface")
-        dialog.resize(460, 280)
+        dialog.resize(480, 300)
         layout = QVBoxLayout(dialog)
 
+        # --- Selection: what is being extended and how it is oriented -------
         info_group = QGroupBox("Selection", dialog)
-        info_layout = QVBoxLayout(info_group)
-        role_txt = role if role else "undef"
-        info_layout.addWidget(QLabel(f"{name} [{topology}]"))
-        info_layout.addWidget(
-            QLabel(
-                "X/Y/Z guide growth along the surface slope. Faults default to Z; horizons to XY."
-                if topology == "TriSurf"
-                else "Enter real X/Y/Z extension values for the selected line endpoints."
+        info_layout = QFormLayout(info_group)
+        info_layout.addRow("Entity:", QLabel(f"{name} [{topology}]"))
+        info_layout.addRow("Role:", QLabel(role if role else "undef"))
+        if is_surface:
+            attitude_txt = (
+                "undefined"
+                if attitude is None
+                else f"dip {attitude[0]:.1f}° → {attitude[1]:05.1f}°  "
+                f"(strike {attitude[2]:05.1f}°, RHR)"
             )
-        )
-        info_layout.addWidget(QLabel(f"Role: {role_txt}"))
+            info_layout.addRow("Mean attitude:", QLabel(attitude_txt))
+        else:
+            attitude_txt = (
+                "undefined"
+                if attitude is None
+                else f"trend {attitude[0]:05.1f}°, plunge {attitude[1]:.1f}°"
+            )
+            info_layout.addRow("Line orientation:", QLabel(attitude_txt))
         layout.addWidget(info_group)
 
-        direction_group = QGroupBox("Extension Vector", dialog)
-        direction_layout = QVBoxLayout(direction_group)
+        # --- Method ---------------------------------------------------------
+        method_group = QGroupBox("Method", dialog)
+        method_layout = QVBoxLayout(method_group)
+        mode_combo = QComboBox(method_group)
+        mode_combo.addItem("Directional extension", "vector")
+        if is_surface:
+            mode_combo.addItem("Boundary dilation (all edges outward)", "dilation")
+        mode_combo.setToolTip(
+            "Directional: grow the selected boundaries toward a geological "
+            "direction, following the local surface slope.\n"
+            "Boundary dilation: grow every open edge outward by 1 unit per iteration."
+        )
+        method_layout.addWidget(mode_combo)
+        live_preview_check = QCheckBox("Live preview", method_group)
+        live_preview_check.setChecked(True)
+        method_layout.addWidget(live_preview_check)
+        layout.addWidget(method_group)
 
-        spin_layout = QHBoxLayout()
-        x_spin = QDoubleSpinBox(direction_group)
-        y_spin = QDoubleSpinBox(direction_group)
-        z_spin = QDoubleSpinBox(direction_group)
-        for label_txt, spin, value in [
-            ("X", x_spin, default_vector[0]),
-            ("Y", y_spin, default_vector[1]),
-            ("Z", z_spin, default_vector[2]),
-        ]:
-            spin.setRange(-vector_limit, vector_limit)
-            spin.setDecimals(3)
-            spin.setSingleStep(max(default_distance / 10.0, 0.1))
-            spin.setValue(float(value))
-            col = QVBoxLayout()
-            col.addWidget(QLabel(label_txt))
-            col.addWidget(spin)
-            spin_layout.addLayout(col)
-        direction_layout.addLayout(spin_layout)
+        # --- Directional extension ----------------------------------------------
+        direction_group = QGroupBox("Directional extension", dialog)
+        direction_form = QFormLayout(direction_group)
 
-        preset_layout = QHBoxLayout()
-        role_button = QPushButton("Role default", direction_group)
-        x_button = QPushButton("+X", direction_group)
-        y_button = QPushButton("+Y", direction_group)
-        z_button = QPushButton("+Z", direction_group)
-        preset_layout.addWidget(role_button)
-        preset_layout.addWidget(x_button)
-        preset_layout.addWidget(y_button)
-        preset_layout.addWidget(z_button)
-        direction_layout.addLayout(preset_layout)
-        layout.addWidget(direction_group)
+        preset_combo = QComboBox(direction_group)
+        if is_surface:
+            preset_combo.addItem("Down-dip", "down_dip")
+            preset_combo.addItem("Up-dip", "up_dip")
+            preset_combo.addItem("Along strike", "strike")
+        else:
+            preset_combo.addItem("Along line", "along_line")
+        preset_combo.addItem("Custom trend / plunge", "custom")
+        preset_combo.setToolTip(
+            "Presets use the mean attitude of the selection. Editing trend or "
+            "plunge switches to Custom."
+        )
+        direction_form.addRow("Direction:", preset_combo)
 
-        options_group = QGroupBox("Extension", dialog)
-        options_layout = QVBoxLayout(options_group)
+        trend_spin = QDoubleSpinBox(direction_group)
+        trend_spin.setRange(0.0, 360.0)
+        trend_spin.setWrapping(True)
+        trend_spin.setDecimals(1)
+        trend_spin.setSingleStep(5.0)
+        trend_spin.setSuffix(" °")
+        trend_spin.setToolTip("Azimuth of the growth direction, clockwise from north (+Y).")
+        direction_form.addRow("Trend (azimuth):", trend_spin)
 
-        distance_layout = QHBoxLayout()
-        distance_layout.addWidget(QLabel("Scale"))
-        distance_spin = QDoubleSpinBox(options_group)
+        plunge_spin = QDoubleSpinBox(direction_group)
+        plunge_spin.setRange(-90.0, 90.0)
+        plunge_spin.setDecimals(1)
+        plunge_spin.setSingleStep(5.0)
+        plunge_spin.setSuffix(" °")
+        plunge_spin.setToolTip(
+            "Angle below horizontal: positive = downward, negative = upward."
+        )
+        direction_form.addRow("Plunge:", plunge_spin)
+
+        distance_spin = QDoubleSpinBox(direction_group)
         distance_spin.setDecimals(3)
-        distance_spin.setRange(0.0, 1_000.0)
-        distance_spin.setSingleStep(0.25)
-        distance_spin.setValue(1.0)
-        distance_layout.addWidget(distance_spin)
-        options_layout.addLayout(distance_layout)
+        distance_spin.setRange(0.0, 1e9)
+        distance_spin.setSingleStep(max(default_distance / 10.0, 0.001))
+        distance_spin.setValue(default_distance)
+        distance_spin.setToolTip(
+            "Extension length in model units. On surfaces the growth follows the "
+            "local slope, so this is measured along the surface."
+        )
+        direction_form.addRow("Distance:", distance_spin)
 
-        side_layout = QHBoxLayout()
-        side_layout.addWidget(QLabel("Side"))
-        side_combo = QComboBox(options_group)
-        if topology == "TriSurf":
-            side_combo.addItem("Positive boundary", "positive")
-            side_combo.addItem("Negative boundary", "negative")
-            side_combo.addItem("Both boundaries", "both")
-            side_combo.setCurrentIndex(2)
+        side_combo = QComboBox(direction_group)
+        if is_surface:
+            side_combo.addItem("Leading edge (toward direction)", "positive")
+            side_combo.addItem("Trailing edge (opposite)", "negative")
+            side_combo.addItem("Both edges", "both")
         else:
             side_combo.addItem("End", "positive")
             side_combo.addItem("Start", "negative")
             side_combo.addItem("Both ends", "both")
-            side_combo.setCurrentIndex(2)
-        side_layout.addWidget(side_combo)
-        options_layout.addLayout(side_layout)
+        side_combo.setCurrentIndex(2)
+        direction_form.addRow("Extend:", side_combo)
 
-        live_preview_check = QCheckBox("Live preview", options_group)
-        live_preview_check.setChecked(True)
-        options_layout.addWidget(live_preview_check)
-        layout.addWidget(options_group)
+        vector_label = QLabel(direction_group)
+        vector_label.setToolTip("Resulting offset in model coordinates.")
+        direction_form.addRow("ΔX, ΔY, ΔZ:", vector_label)
+        layout.addWidget(direction_group)
+
+        # --- Boundary dilation ----------------------------------------------
+        dilation_group = QGroupBox("Boundary dilation", dialog)
+        dilation_form = QFormLayout(dilation_group)
+        iterations_spin = QSpinBox(dilation_group)
+        iterations_spin.setRange(1, 2_147_483_647)
+        iterations_spin.setValue(1)
+        iterations_spin.setToolTip("Each iteration grows every open edge by 1 unit.")
+        dilation_form.addRow("Iterations:", iterations_spin)
+        if is_surface:
+            layout.addWidget(dilation_group)
 
         buttons_layout = QHBoxLayout()
         apply_button = QPushButton("Apply", dialog)
@@ -4275,68 +4302,101 @@ class View3D(ViewVTK):
         buttons_layout.addWidget(close_button)
         layout.addLayout(buttons_layout)
 
-        def set_vector(vector):
-            x_spin.blockSignals(True)
-            y_spin.blockSignals(True)
-            z_spin.blockSignals(True)
-            x_spin.setValue(float(vector[0]))
-            y_spin.setValue(float(vector[1]))
-            z_spin.setValue(float(vector[2]))
-            x_spin.blockSignals(False)
-            y_spin.blockSignals(False)
-            z_spin.blockSignals(False)
-            update_preview()
+        def preset_trend_plunge(preset):
+            if attitude is None:
+                return None
+            if preset == "down_dip":
+                return attitude[1], attitude[0]
+            if preset == "up_dip":
+                return (attitude[1] + 180.0) % 360.0, -attitude[0]
+            if preset == "strike":
+                return attitude[2], 0.0
+            if preset == "along_line":
+                return attitude
+            return None
 
-        def get_vector():
-            return np_array(
-                [x_spin.value(), y_spin.value(), z_spin.value()],
-                dtype=float,
+        def get_direction():
+            return direction_from_trend_plunge(trend_spin.value(), plunge_spin.value())
+
+        def update_controls():
+            dilation_mode = mode_combo.currentData() == "dilation"
+            direction_group.setEnabled(not dilation_mode)
+            dilation_group.setEnabled(dilation_mode)
+            offset = get_direction() * distance_spin.value()
+            vector_label.setText(
+                f"{offset[0]:.3f}, {offset[1]:.3f}, {offset[2]:.3f}"
+            )
+
+        def build(preview):
+            if mode_combo.currentData() == "dilation":
+                out_obj = vtk_obj
+                for _ in range(iterations_spin.value()):
+                    out_obj = out_obj.boundary_dilation(tol=1.0)
+                return out_obj
+            builder = (
+                self._build_extension_preview_geometry
+                if preview
+                else self._build_extended_geology_entity
+            )
+            return builder(
+                vtk_obj=vtk_obj,
+                topology=topology,
+                direction=get_direction(),
+                distance=float(distance_spin.value()),
+                side=side_combo.currentData(),
             )
 
         def update_preview():
+            update_controls()
             if not live_preview_check.isChecked():
                 self._cleanup_extend_surface_preview()
                 return
-            preview_obj = self._build_extension_preview_geometry(
-                vtk_obj=vtk_obj,
-                topology=topology,
-                direction=get_vector(),
-                distance=float(distance_spin.value()),
-                side=side_combo.currentData(),
-            )
-            self._show_extend_surface_preview(uid=uid, vtk_obj=preview_obj)
+            self._show_extend_surface_preview(uid=uid, vtk_obj=build(preview=True))
 
-        role_button.clicked.connect(
-            lambda: set_vector(
-                self._default_extension_vector(
-                    vtk_obj=vtk_obj, topology=topology, role=role
-                )
-                * default_distance
-            )
-        )
-        x_button.clicked.connect(
-            lambda: set_vector(np_array([default_distance, 0.0, 0.0]))
-        )
-        y_button.clicked.connect(
-            lambda: set_vector(np_array([0.0, default_distance, 0.0]))
-        )
-        z_button.clicked.connect(
-            lambda: set_vector(np_array([0.0, 0.0, default_distance]))
-        )
+        def apply_preset():
+            values = preset_trend_plunge(preset_combo.currentData())
+            if values is not None:
+                for spin, value in ((trend_spin, values[0]), (plunge_spin, values[1])):
+                    spin.blockSignals(True)
+                    spin.setValue(float(value))
+                    spin.blockSignals(False)
+            update_preview()
 
-        for spin in [x_spin, y_spin, z_spin, distance_spin]:
-            spin.valueChanged.connect(update_preview)
+        def angles_edited():
+            if preset_combo.currentData() != "custom":
+                preset_combo.blockSignals(True)
+                preset_combo.setCurrentIndex(preset_combo.findData("custom"))
+                preset_combo.blockSignals(False)
+            update_preview()
+
+        # Faults usually need growth down-dip (to depth); other surfaces
+        # along strike. Without a defined attitude fall back to Custom.
+        initial_preset = (
+            "custom"
+            if attitude is None
+            else "along_line"
+            if not is_surface
+            else "down_dip"
+            if role == "fault"
+            else "strike"
+        )
+        preset_combo.setCurrentIndex(preset_combo.findData(initial_preset))
+        values = preset_trend_plunge(initial_preset)
+        if values is not None:
+            trend_spin.setValue(float(values[0]))
+            plunge_spin.setValue(float(values[1]))
+
+        preset_combo.currentIndexChanged.connect(apply_preset)
+        trend_spin.valueChanged.connect(angles_edited)
+        plunge_spin.valueChanged.connect(angles_edited)
+        distance_spin.valueChanged.connect(update_preview)
         side_combo.currentIndexChanged.connect(update_preview)
+        mode_combo.currentIndexChanged.connect(update_preview)
+        iterations_spin.valueChanged.connect(update_preview)
         live_preview_check.toggled.connect(update_preview)
 
         def apply_extension():
-            out_obj = self._build_extended_geology_entity(
-                vtk_obj=vtk_obj,
-                topology=topology,
-                direction=get_vector(),
-                distance=float(distance_spin.value()),
-                side=side_combo.currentData(),
-            )
+            out_obj = build(preview=False)
             if out_obj is None:
                 return
             self._cleanup_extend_surface_preview()

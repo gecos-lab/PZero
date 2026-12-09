@@ -9,6 +9,59 @@ from vtkmodules.vtkCommonDataModel import vtkCellArray
 from vtkmodules.vtkFiltersCore import vtkPolyDataNormals
 
 
+def direction_from_trend_plunge(trend, plunge):
+    """Unit vector for a geological trend (azimuth from north, clockwise) and
+    plunge (degrees below horizontal; negative points upward). X = east,
+    Y = north, Z = up."""
+    trend, plunge = np.radians(trend), np.radians(plunge)
+    return np.array(
+        [
+            np.cos(plunge) * np.sin(trend),
+            np.cos(plunge) * np.cos(trend),
+            -np.sin(plunge),
+        ]
+    )
+
+
+def trend_plunge_from_vector(vector):
+    """Inverse of direction_from_trend_plunge; returns (trend, plunge) in degrees."""
+    vector = np.asarray(vector, dtype=float)
+    length = np.linalg.norm(vector)
+    if length == 0:
+        return 0.0, 0.0
+    x, y, z = vector / length
+    trend = float(np.degrees(np.arctan2(x, y)) % 360.0) if np.hypot(x, y) > 1e-9 else 0.0
+    return trend, float(np.degrees(np.arcsin(np.clip(-z, -1.0, 1.0))))
+
+
+def mean_attitude(vtk_obj, topology):
+    """Mean orientation of an entity.
+
+    TriSurf: (dip, dip_direction, strike) of the best-fit plane, strike by the
+    right-hand rule. PolyLine: (trend, plunge) from its first to its last point.
+    Returns None when the orientation is undefined.
+    """
+    points = np.asarray(vtk_obj.points, dtype=float)
+    if topology == "PolyLine":
+        if len(points) < 2 or np.allclose(points[0], points[-1]):
+            return None
+        return trend_plunge_from_vector(points[-1] - points[0])
+    if len(points) < 3:
+        return None
+    centered = points - points.mean(axis=0)
+    normal = np.linalg.eigh(centered.T @ centered)[1][:, 0]
+    if normal[2] < 0:
+        normal = -normal
+    dip = float(np.degrees(np.arccos(np.clip(normal[2], -1.0, 1.0))))
+    # An upward normal leans toward the dip direction.
+    dip_direction = (
+        float(np.degrees(np.arctan2(normal[0], normal[1])) % 360.0)
+        if np.hypot(normal[0], normal[1]) > 1e-9
+        else 0.0
+    )
+    return dip, dip_direction, (dip_direction - 90.0) % 360.0
+
+
 def _copy_tuple_arrays(attributes, source_ids):
     """Append source tuples in bulk, including numeric and string arrays."""
     ids = vtkIdList()
