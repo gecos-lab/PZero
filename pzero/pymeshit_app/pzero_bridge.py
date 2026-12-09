@@ -249,7 +249,7 @@ class PZeroPymeshitBridge:
         collection_key: str,
         uid: str,
         face_id: Optional[int] = None,
-        extension_factor: float = 0.2,
+        dilation_iterations: int = 0,
     ) -> Optional[np.ndarray]:
         """
         Return the XYZ coordinates for the requested entity, or None.
@@ -262,9 +262,11 @@ class PZeroPymeshitBridge:
             Unique identifier of the entity
         face_id : Optional[int]
             For boundary cubes: 0=bottom, 1=top, 2=front, 3=back, 4=left, 5=right
-        extension_factor : float
-            Factor by which to extend boundary faces (default 0.2 = 20% extension)
-            Only applies to boundary faces. Increase this if intersections are incomplete.
+        dilation_iterations : int
+            Outward growth, 1 unit per iteration (default 0 = no growth).
+            Boundary faces and TriSurfs grow by boundary dilation in their own
+            plane; PolyLines grow at both ends along their end tangents.
+            Increase this if intersections are incomplete.
 
         Returns
         -------
@@ -280,9 +282,42 @@ class PZeroPymeshitBridge:
 
         # Extract specific face for boundary cubes
         if face_id is not None and collection_key == "boundary_coll":
-            return _extract_boundary_face(vtk_obj, face_id, extension_factor)
+            return _extract_boundary_face(vtk_obj, face_id, dilation_iterations)
 
-        return _vtk_dataset_to_points(vtk_obj)
+        from pzero.entities_factory import PolyLine, TriSurf
+
+        if isinstance(vtk_obj, TriSurf):
+            vtk_obj = _dilated_trisurf(vtk_obj, dilation_iterations)
+        points = _vtk_dataset_to_points(vtk_obj)
+        if isinstance(vtk_obj, PolyLine):
+            points = extend_polyline_ends(points, dilation_iterations)
+        return points
+
+    def load_trisurf(
+        self, collection_key: str, uid: str, dilation_iterations: int = 0
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]]:
+        """
+        Return (vertices, triangles, boundary loop) of a TriSurf entity after
+        ``dilation_iterations`` boundary dilations of 1 unit each, or None.
+        The boundary loop is None when it cannot be extracted.
+        """
+        vtk_obj = self._get_trisurf(collection_key, uid)
+        if vtk_obj is None:
+            return None
+        vtk_obj = _dilated_trisurf(vtk_obj, dilation_iterations)
+        tri_data = _trisurf_arrays(vtk_obj)
+        if tri_data is None:
+            return None
+        return tri_data[0], tri_data[1], _trisurf_boundary_points(vtk_obj)
+
+    def _get_trisurf(self, collection_key: str, uid: str):
+        collection = getattr(self._project, collection_key, None)
+        if collection is None or not hasattr(collection, "get_uid_vtk_obj"):
+            return None
+        vtk_obj = collection.get_uid_vtk_obj(uid)
+        from pzero.entities_factory import TriSurf
+
+        return vtk_obj if isinstance(vtk_obj, TriSurf) else None
 
     def load_triangles(
         self, collection_key: str, uid: str
@@ -304,40 +339,14 @@ class PZeroPymeshitBridge:
             vertices: (N, 3) array of point coordinates
             triangles: (M, 3) array of triangle indices into vertices
         """
-        collection = getattr(self._project, collection_key, None)
-        if collection is None:
-            return None
-        if not hasattr(collection, "get_uid_vtk_obj"):
-            return None
-
-        vtk_obj = collection.get_uid_vtk_obj(uid)
-        if vtk_obj is None:
-            return None
-
-        # Check if it's a TriSurf
-        from pzero.entities_factory import TriSurf
-
-        if not isinstance(vtk_obj, TriSurf):
-            return None
-
-        # Extract vertices
-        vertices = _vtk_dataset_to_points(vtk_obj)
-        if vertices is None or len(vertices) == 0:
-            return None
-
-        # Extract triangles using TriSurf's cells property
-        try:
-            cells = vtk_obj.cells  # Returns (N, 3) array of triangle indices
-            if cells is None or len(cells) == 0:
-                return None
-            triangles = np.asarray(cells, dtype=np.int32)
-        except Exception:
-            return None
-
-        return vertices, triangles
+        return _trisurf_arrays(self._get_trisurf(collection_key, uid))
 
     def load_trisurf_components(
-        self, collection_key: str, uid: str, target_face_count: int = 4
+        self,
+        collection_key: str,
+        uid: str,
+        target_face_count: int = 4,
+        dilation_iterations: int = 0,
     ) -> List[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]]:
         """
         Extract triangle components/faces from a TriSurf entity.
@@ -346,19 +355,29 @@ class PZeroPymeshitBridge:
         one geology TriSurf. PyMeshIt needs those independent border faces as
         separate surfaces, so split by triangle connectivity and provide each
         component's vertices, triangles, and ordered boundary loop.
+
+        Each component is then grown by ``dilation_iterations`` boundary
+        dilations of 1 unit, so neighbouring faces overlap across their cuts.
         """
+        components = [
+            _dilate_component(vertices, triangles, boundary, dilation_iterations)
+            for vertices, triangles, boundary in self._split_trisurf(
+                collection_key, uid, target_face_count
+            )
+        ]
+        return [component for component in components if component is not None]
+
+    def _split_trisurf(
+        self, collection_key: str, uid: str, target_face_count: int
+    ) -> List[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]]:
         try:
             target_face_count = int(target_face_count)
         except (TypeError, ValueError):
             target_face_count = 4
         target_face_count = max(2, min(24, target_face_count))
 
-        collection = getattr(self._project, collection_key, None)
-        vtk_obj = None
-        if collection is not None and hasattr(collection, "get_uid_vtk_obj"):
-            vtk_obj = collection.get_uid_vtk_obj(uid)
-
-        tri_data = self.load_triangles(collection_key, uid)
+        vtk_obj = self._get_trisurf(collection_key, uid)
+        tri_data = _trisurf_arrays(vtk_obj)
         if tri_data is None:
             return []
 
@@ -402,41 +421,120 @@ class PZeroPymeshitBridge:
             Array of shape (N, 3) containing ordered boundary edge points,
             or None if extraction fails
         """
-        collection = getattr(self._project, collection_key, None)
-        if collection is None:
-            return None
-        if not hasattr(collection, "get_uid_vtk_obj"):
-            return None
-
-        vtk_obj = collection.get_uid_vtk_obj(uid)
-        if vtk_obj is None:
-            return None
-
-        # Check if it's a TriSurf
-        from pzero.entities_factory import TriSurf
-
-        if not isinstance(vtk_obj, TriSurf):
-            return None
-
-        # Extract boundary using TriSurf's get_clean_boundary method
-        try:
-            boundary_polydata = vtk_obj.get_clean_boundary()
-            if boundary_polydata is None:
-                return None
-
-            # Extract ordered boundary points from the VTK polylines
-            boundary_points = _extract_ordered_boundary_points(boundary_polydata)
-            if boundary_points is None or len(boundary_points) == 0:
-                return None
-
-            return boundary_points
-        except Exception:
-            return None
+        return _trisurf_boundary_points(self._get_trisurf(collection_key, uid))
 
 
 # ------------------------------------------------------------------------- #
 # Helpers
 # ------------------------------------------------------------------------- #
+def _trisurf_arrays(vtk_obj) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Return (vertices, triangles) of a TriSurf, or None."""
+    if vtk_obj is None:
+        return None
+    vertices = _vtk_dataset_to_points(vtk_obj)
+    if vertices is None or len(vertices) == 0:
+        return None
+    try:
+        cells = vtk_obj.cells  # Returns (N, 3) array of triangle indices
+        if cells is None or len(cells) == 0:
+            return None
+        return vertices, np.asarray(cells, dtype=np.int32)
+    except Exception:
+        return None
+
+
+def _trisurf_boundary_points(vtk_obj) -> Optional[np.ndarray]:
+    """Return the ordered outer boundary loop of a TriSurf, or None."""
+    if vtk_obj is None:
+        return None
+    try:
+        boundary_polydata = vtk_obj.get_clean_boundary()
+        if boundary_polydata is None:
+            return None
+        boundary_points = _extract_ordered_boundary_points(boundary_polydata)
+        if boundary_points is None or len(boundary_points) == 0:
+            return None
+        return boundary_points
+    except Exception:
+        return None
+
+
+def _dilation_count(iterations) -> int:
+    try:
+        return max(0, int(iterations))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _dilated_trisurf(vtk_obj, iterations):
+    """Return a copy of a TriSurf grown by ``iterations`` boundary dilations
+    of 1 unit each, in the plane of the boundary triangles. With 0 iterations
+    the input itself is returned."""
+    for _ in range(_dilation_count(iterations)):
+        vtk_obj = vtk_obj.boundary_dilation(tol=1.0)
+    return vtk_obj
+
+
+def _trisurf_from_arrays(vertices: np.ndarray, triangles: np.ndarray):
+    from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray
+    from pzero.entities_factory import TriSurf
+
+    points = vtkPoints()
+    points.SetData(numpy_to_vtk(np.asarray(vertices, dtype=float), deep=True))
+    cells = vtkCellArray()
+    cells.SetData(
+        3,
+        numpy_to_vtkIdTypeArray(
+            np.asarray(triangles, dtype=np.int64)[:, :3].ravel(), deep=True
+        ),
+    )
+    surface = TriSurf()
+    surface.SetPoints(points)
+    surface.SetPolys(cells)
+    return surface
+
+
+def _dilate_component(
+    vertices: np.ndarray,
+    triangles: np.ndarray,
+    boundary: Optional[np.ndarray],
+    iterations,
+) -> Optional[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]]:
+    """Grow one split TriSurf component by boundary dilation."""
+    if _dilation_count(iterations) == 0:
+        return vertices, triangles, boundary
+    tri_data = _trisurf_arrays(
+        _dilated_trisurf(_trisurf_from_arrays(vertices, triangles), iterations)
+    )
+    if tri_data is None:
+        return None
+    vertices, triangles = tri_data
+    return vertices, triangles, _component_boundary_loop(vertices, triangles)
+
+
+def extend_polyline_ends(
+    points: Optional[np.ndarray], iterations
+) -> Optional[np.ndarray]:
+    """Move both end points of a polyline outward along their end tangents,
+    by 1 unit per iteration, matching the growth rate of boundary dilation."""
+    iterations = _dilation_count(iterations)
+    if points is None or iterations == 0 or len(points) < 2:
+        return points
+    extended = np.asarray(points, dtype=float).copy()
+    for end, inner in ((0, slice(1, None)), (-1, slice(None, -1))):
+        # Use the nearest distinct point so duplicate vertices give a tangent.
+        others = extended[inner] if end == 0 else extended[inner][::-1]
+        vectors = extended[end] - others
+        lengths = np.linalg.norm(vectors, axis=1)
+        distinct = np.flatnonzero(lengths > 0)
+        if len(distinct):
+            first = distinct[0]
+            extended[end] += vectors[first] / lengths[first] * iterations
+    return extended
+
+
 def _count_points(vtk_obj) -> int:
     """Count the number of points in a VTK object."""
     if vtk_obj is None or not hasattr(vtk_obj, "GetNumberOfPoints"):
@@ -1079,10 +1177,10 @@ def _is_boundary_cube(vtk_obj) -> bool:
 
 
 def _extract_boundary_face(
-    vtk_obj, face_id: int, extension_factor: float = 0.2
+    vtk_obj, face_id: int, dilation_iterations: int = 0
 ) -> Optional[np.ndarray]:
     """
-    Extract one face from a PZero boundary cube and extend it outward.
+    Extract one face from a PZero boundary cube and grow it by boundary dilation.
 
     The cube has 8 vertices arranged as:
     - Bottom layer (z=bottom): points 0, 1, 2, 3
@@ -1107,20 +1205,20 @@ def _extract_boundary_face(
         - 3: Back face, max Y (points 3, 2, 6, 7)
         - 4: Left face, min X (points 0, 3, 7, 4)
         - 5: Right face, max X (points 1, 2, 6, 5)
-    extension_factor : float
-        Factor by which to extend the face beyond its original bounds (default 0.2 = 20%)
+    dilation_iterations : int
+        Boundary dilation iterations, 1 unit of outward growth each (default 0)
 
     Returns
     -------
     Optional[np.ndarray]
-        Array of shape (4, 3) containing the 4 corner points of the extended face,
+        Array of shape (4, 3) containing the 4 corner points of the dilated face,
         or None if extraction fails
     """
     all_points = _vtk_dataset_to_points(vtk_obj)
     if all_points is None or len(all_points) != 8:
         return None
 
-    # Define face vertex indices
+    # Define face vertex indices, each listed in loop order around the face.
     face_indices = {
         0: [0, 1, 2, 3],  # Bottom
         1: [4, 5, 6, 7],  # Top
@@ -1133,45 +1231,18 @@ def _extract_boundary_face(
     if face_id not in face_indices:
         return None
 
-    indices = face_indices[face_id]
-    face_points = all_points[indices].copy()
-
-    # Extend the face outward to ensure proper intersection with internal geometry
-    extended_face = _extend_boundary_face(face_points, face_id, extension_factor)
-
-    return extended_face
+    face_points = all_points[face_indices[face_id]].copy()
+    # Grow the face so border faces cross-cut internal geometry (like faults)
+    # during intersection calculations.
+    return _dilate_boundary_face(face_points, dilation_iterations)
 
 
-def _extend_boundary_face(
-    face_points: np.ndarray, face_id: int, extension_factor: float
-) -> np.ndarray:
-    """
-    Extend a boundary face outward from its center.
-
-    This ensures that border faces properly cross-cut internal geometry (like faults)
-    during intersection calculations.
-
-    Parameters
-    ----------
-    face_points : np.ndarray
-        Array of shape (4, 3) containing the 4 corner points of the face
-    face_id : int
-        Face identifier (0-5)
-    extension_factor : float
-        Factor by which to extend the face (0.2 = 20% extension on each side)
-
-    Returns
-    -------
-    np.ndarray
-        Extended face points (4, 3)
-    """
-    # Calculate face center
-    center = np.mean(face_points, axis=0)
-
-    # Extend each point away from center
-    extended_points = np.zeros_like(face_points)
-    for i in range(4):
-        direction = face_points[i] - center
-        extended_points[i] = face_points[i] + direction * extension_factor
-
-    return extended_points
+def _dilate_boundary_face(face_points: np.ndarray, iterations) -> np.ndarray:
+    """Grow a 4-corner face outward in its plane with TriSurf boundary dilation."""
+    if _dilation_count(iterations) == 0:
+        return face_points
+    face = _trisurf_from_arrays(face_points, np.array([[0, 1, 2], [0, 2, 3]]))
+    dilated = _vtk_dataset_to_points(_dilated_trisurf(face, iterations))
+    if dilated is None or len(dilated) != len(face_points):
+        return face_points
+    return dilated
