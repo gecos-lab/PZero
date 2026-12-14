@@ -5839,6 +5839,15 @@ class MeshItWorkflowGUI(QWidget):
         )
         quality_layout.addRow("", self.tri_use_edges_checkbox)
 
+        self.tri_clean_surface_checkbox = QCheckBox("Clean surface after triangulation")
+        self.tri_clean_surface_checkbox.setChecked(False)
+        self.tri_clean_surface_checkbox.setToolTip(
+            "Remove non-manifold geometry and improve triangle quality after "
+            "triangulation. Segmentation points, constraint edges and the surface "
+            "boundary are locked and stay exactly as they are."
+        )
+        quality_layout.addRow("", self.tri_clean_surface_checkbox)
+
         tri_layout.addWidget(quality_group)
 
         # Run triangulation button
@@ -6194,6 +6203,15 @@ class MeshItWorkflowGUI(QWidget):
             "constraints for the conforming surface mesh."
         )
         mg.addRow("", self.mesh_use_edges_checkbox)
+
+        self.mesh_clean_surface_checkbox = QCheckBox("Clean surface after remeshing")
+        self.mesh_clean_surface_checkbox.setChecked(False)
+        self.mesh_clean_surface_checkbox.setToolTip(
+            "Remove non-manifold geometry and improve triangle quality after the "
+            "conforming mesh is generated. The selected PLC points, hull and "
+            "intersection edges are locked and stay exactly as they are."
+        )
+        mg.addRow("", self.mesh_clean_surface_checkbox)
 
         # Per‑surface table
         self.mesh_length_by_surface = {}
@@ -10128,13 +10146,16 @@ class MeshItWorkflowGUI(QWidget):
                                     "triangles"
                                 ]
                                 ds["conforming_mesh"]["holes"] = []
+                                self._clean_conforming_mesh_if_requested(
+                                    ds, pts3d, seg_arr, name
+                                )
 
                                 steiner_count = tri_res.get("steiner_count", 0)
                                 ok += 1
                                 logger.info(
                                     f"✓ Isomap conforming mesh generated for '{name}': "
-                                    f"{len(tri_res['vertices'])} vertices ({steiner_count} Steiner), "
-                                    f"{len(tri_res['triangles'])} triangles"
+                                    f"{len(ds['conforming_mesh']['vertices'])} vertices ({steiner_count} Steiner), "
+                                    f"{len(ds['conforming_mesh']['triangles'])} triangles"
                                 )
                                 continue  # Skip standard triangulation
                             else:
@@ -10185,6 +10206,9 @@ class MeshItWorkflowGUI(QWidget):
                         well_feature_sizes=well_feature_sizes,
                     )
                     if success:
+                        self._clean_conforming_mesh_if_requested(
+                            ds, pts3d, seg_arr, name
+                        )
                         ok += 1
                         logger.info(
                             "✓ Conforming mesh generated for '%s' with edge constraints: %d vertices, %d triangles",
@@ -10244,10 +10268,13 @@ class MeshItWorkflowGUI(QWidget):
                 ds["conforming_mesh"]["holes"] = (
                     [[h.x, h.y, h.z] for h in holes] if holes else []
                 )
+                self._clean_conforming_mesh_if_requested(ds, pts3d, seg_arr, name)
 
                 ok += 1
                 logger.info(
-                    f"✓ Conforming mesh generated for '{name}': {len(v3d)} vertices, {len(tris)} triangles"
+                    f"✓ Conforming mesh generated for '{name}': "
+                    f"{len(ds['conforming_mesh']['vertices'])} vertices, "
+                    f"{len(ds['conforming_mesh']['triangles'])} triangles"
                 )
             except Exception as e:
                 fails.append((name, str(e)))
@@ -10260,6 +10287,52 @@ class MeshItWorkflowGUI(QWidget):
         self.statusBar().showMessage(
             f"Conforming surface mesh generation finished: {ok}/{total} succeeded.",
             6000,
+        )
+
+    def _clean_surface_result(
+        self, mesh, plc_points, plc_segments, name, source=None
+    ) -> None:
+        """Apply the PLC-preserving cleanup in place; on failure keep the mesh."""
+        source = source or {}
+        try:
+            from Pymeshit.surface_processing import clean_surface_mesh
+
+            vertices, triangles, report = clean_surface_mesh(
+                mesh["vertices"],
+                mesh["triangles"],
+                plc_points,
+                plc_segments,
+                reference_vertices=source.get("vertices"),
+                reference_triangles=source.get("triangles"),
+            )
+        except Exception as exc:
+            logger.error(
+                "Surface cleanup failed for '%s', keeping the unfiltered mesh: %s",
+                name,
+                exc,
+                exc_info=True,
+            )
+            return
+        if report.applied:
+            mesh["vertices"] = vertices
+            mesh["triangles"] = triangles
+        logger.info("Surface cleanup for '%s': %s", name, report.summary())
+
+    def _clean_conforming_mesh_if_requested(
+        self, dataset, pts3d, seg_arr, name
+    ) -> None:
+        """Run the cleanup on a new conforming mesh using its selected constraints."""
+        if not self.mesh_clean_surface_checkbox.isChecked():
+            return
+        plc_points = np.array([[p.x, p.y, p.z] for p in pts3d], dtype=float)
+        self._run_mesh_task(
+            f"Cleaning surface mesh: {name}...",
+            self._clean_surface_result,
+            dataset["conforming_mesh"],
+            plc_points,
+            seg_arr,
+            name,
+            dataset.get("source_triangulation_result"),
         )
 
     def _collect_well_feature_points_for_surface(
@@ -13468,6 +13541,27 @@ segmentation, triangulation, and visualization.
             return False
 
     def _run_triangulation_for_dataset(self, dataset_index):
+        """Triangulate a dataset, then clean it if requested. Returns True on success."""
+        if not self._triangulate_dataset(dataset_index):
+            return False
+        dataset = self.datasets[dataset_index]
+        if (
+            self.tri_clean_surface_checkbox.isChecked()
+            and not self._skip_surface_workflow_for_dataset(dataset)
+        ):
+            boundary_xyz, boundary_segs = (
+                self._build_boundary_constraints_from_segments(dataset["segments"])
+            )
+            self._clean_surface_result(
+                dataset["triangulation_result"],
+                boundary_xyz,
+                boundary_segs,
+                dataset.get("name", f"Dataset {dataset_index}"),
+                dataset.get("source_triangulation_result"),
+            )
+        return True
+
+    def _triangulate_dataset(self, dataset_index):
         """Run triangulation for a specific dataset index. Returns True on success, False on error."""
         if not (0 <= dataset_index < len(self.datasets)):
             logger.error(f"Invalid dataset index {dataset_index} for triangulation.")
@@ -20404,7 +20498,7 @@ segmentation, triangulation, and visualization.
 
         self.repair_failed_facet_btn = QPushButton("Repair Highlighted")
         self.repair_failed_facet_btn.setToolTip(
-            "Try to repair the highlighted skipped facet by locally splitting it along crossing facets."
+            "Move the facets TetGen rejected to valid positions. PLC vertices, boundaries and walls stay fixed."
         )
         self.repair_failed_facet_btn.setEnabled(False)
         self.repair_failed_facet_btn.clicked.connect(
@@ -21058,354 +21152,6 @@ segmentation, triangulation, and visualization.
             return best_idx, best_distance
         return None, best_distance if np.isfinite(best_distance) else None
 
-    @staticmethod
-    def _point_key_for_repair(
-        point: np.ndarray, decimals: int = 6
-    ) -> Tuple[float, float, float]:
-        point = np.asarray(point, dtype=float)
-        return tuple(float(round(float(value), decimals)) for value in point[:3])
-
-    @staticmethod
-    def _triangle_plane_basis_for_repair(
-        coords: np.ndarray,
-    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        """Return origin and two orthonormal in-plane axes for one triangle."""
-        coords = np.asarray(coords, dtype=float)
-        if coords.shape[0] != 3 or coords.shape[1] < 3:
-            return None
-        origin = coords[0, :3].copy()
-        edge1 = coords[1, :3] - origin
-        edge2 = coords[2, :3] - origin
-        edge1_len = float(np.linalg.norm(edge1))
-        normal = np.cross(edge1, edge2)
-        normal_len = float(np.linalg.norm(normal))
-        if edge1_len <= 0.0 or normal_len <= 0.0:
-            return None
-        axis_u = edge1 / edge1_len
-        normal = normal / normal_len
-        axis_v = np.cross(normal, axis_u)
-        axis_v_len = float(np.linalg.norm(axis_v))
-        if axis_v_len <= 0.0:
-            return None
-        return origin, axis_u, axis_v / axis_v_len
-
-    @staticmethod
-    def _project_points_to_repair_plane(
-        points: np.ndarray,
-        basis: Tuple[np.ndarray, np.ndarray, np.ndarray],
-    ) -> np.ndarray:
-        origin, axis_u, axis_v = basis
-        rel = np.asarray(points, dtype=float)[:, :3] - origin
-        return np.column_stack((rel @ axis_u, rel @ axis_v))
-
-    @staticmethod
-    def _unproject_points_from_repair_plane(
-        points_2d: np.ndarray,
-        basis: Tuple[np.ndarray, np.ndarray, np.ndarray],
-    ) -> np.ndarray:
-        origin, axis_u, axis_v = basis
-        points_2d = np.asarray(points_2d, dtype=float)
-        return origin + points_2d[:, 0:1] * axis_u + points_2d[:, 1:2] * axis_v
-
-    def _add_repair_point(
-        self,
-        repair_points: List[np.ndarray],
-        point: np.ndarray,
-        tolerance: float,
-    ) -> int:
-        """Add or reuse a local repair point."""
-        point = np.asarray(point, dtype=float)[:3]
-        for idx, existing in enumerate(repair_points):
-            if float(np.linalg.norm(existing - point)) <= tolerance:
-                return idx
-        repair_points.append(point.copy())
-        return len(repair_points) - 1
-
-    def _collect_failed_facet_crossing_segments(
-        self,
-        surface_idx: int,
-        tri_idx: int,
-    ) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[str], List[Dict[str, Any]]]:
-        """Find local triangle-triangle intersection segments crossing a failed facet."""
-        surface_data = getattr(self, "tetra_surface_data", {}).get(surface_idx)
-        if not surface_data:
-            return [], [], []
-
-        vertices = np.asarray(surface_data.get("vertices", []), dtype=float)
-        triangles = np.asarray(surface_data.get("triangles", []), dtype=np.int64)
-        if (
-            vertices.ndim != 2
-            or triangles.ndim != 2
-            or not (0 <= tri_idx < len(triangles))
-        ):
-            return [], [], []
-
-        failed_coords = vertices[triangles[tri_idx, :3], :3]
-        bbox_min = failed_coords.min(axis=0)
-        bbox_max = failed_coords.max(axis=0)
-        bbox_diag = float(np.linalg.norm(bbox_max - bbox_min))
-        tolerance = max(1e-4, bbox_diag * 1e-8)
-        bbox_pad = max(1.0, bbox_diag * 0.05)
-
-        try:
-            from Pymeshit.intersection_utils import (
-                Triangle,
-                triangle_triangle_intersection,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Could not import triangle intersection helper for facet repair: %s",
-                exc,
-            )
-            return [], [], []
-
-        failed_triangle = Triangle(
-            Vector3D(*failed_coords[0]),
-            Vector3D(*failed_coords[1]),
-            Vector3D(*failed_coords[2]),
-        )
-        failed_vertex_keys = {
-            self._point_key_for_repair(point) for point in failed_coords
-        }
-
-        segments: List[Tuple[np.ndarray, np.ndarray]] = []
-        partner_names = set()
-        crossing_details: List[Dict[str, Any]] = []
-        segment_keys = set()
-
-        for other_idx, other_data in getattr(self, "tetra_surface_data", {}).items():
-            other_vertices = np.asarray(other_data.get("vertices", []), dtype=float)
-            other_triangles = np.asarray(
-                other_data.get("triangles", []), dtype=np.int64
-            )
-            if (
-                other_vertices.ndim != 2
-                or other_triangles.ndim != 2
-                or len(other_triangles) == 0
-            ):
-                continue
-
-            tri_pts = other_vertices[other_triangles[:, :3], :3]
-            tri_mins = tri_pts.min(axis=1)
-            tri_maxs = tri_pts.max(axis=1)
-            mask = np.all(tri_maxs >= (bbox_min - bbox_pad), axis=1) & np.all(
-                tri_mins <= (bbox_max + bbox_pad), axis=1
-            )
-            candidate_indices = np.where(mask)[0]
-
-            for candidate_idx in candidate_indices:
-                if other_idx == surface_idx and int(candidate_idx) == int(tri_idx):
-                    continue
-
-                candidate_coords = tri_pts[int(candidate_idx)]
-                if other_idx == surface_idx:
-                    candidate_keys = {
-                        self._point_key_for_repair(point) for point in candidate_coords
-                    }
-                    # Same-surface neighbors that only touch by existing vertices/edges do
-                    # not define a missing cross-surface constraint.
-                    if len(failed_vertex_keys.intersection(candidate_keys)) >= 1:
-                        continue
-
-                try:
-                    other_triangle = Triangle(
-                        Vector3D(*candidate_coords[0]),
-                        Vector3D(*candidate_coords[1]),
-                        Vector3D(*candidate_coords[2]),
-                    )
-                    intersection = triangle_triangle_intersection(
-                        failed_triangle, other_triangle
-                    )
-                except Exception:
-                    continue
-
-                if len(intersection) < 2:
-                    continue
-
-                p0 = np.asarray(
-                    [intersection[0].x, intersection[0].y, intersection[0].z],
-                    dtype=float,
-                )
-                p1 = np.asarray(
-                    [intersection[1].x, intersection[1].y, intersection[1].z],
-                    dtype=float,
-                )
-                if float(np.linalg.norm(p1 - p0)) <= tolerance:
-                    continue
-
-                key0 = self._point_key_for_repair(p0)
-                key1 = self._point_key_for_repair(p1)
-                segment_key = tuple(sorted((key0, key1)))
-                if segment_key in segment_keys:
-                    continue
-                segment_keys.add(segment_key)
-
-                segments.append((p0, p1))
-                other_name = other_data.get("name", f"Surface_{other_idx}")
-                partner_names.add(other_name)
-                crossing_details.append(
-                    {
-                        "surface_idx": int(other_idx),
-                        "tri_idx": int(candidate_idx),
-                        "surface_name": other_name,
-                        "segment": (p0, p1),
-                    }
-                )
-
-        return segments, sorted(partner_names), crossing_details
-
-    def _triangulate_failed_facet_repair_patch(
-        self,
-        failed_coords: np.ndarray,
-        crossing_segments: List[Tuple[np.ndarray, np.ndarray]],
-        tolerance: float,
-    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        """Triangulate one failed facet with local crossing segments inserted."""
-        basis = self._triangle_plane_basis_for_repair(failed_coords)
-        if basis is None:
-            return None, None
-
-        repair_points: List[np.ndarray] = [
-            np.asarray(point, dtype=float)[:3].copy() for point in failed_coords
-        ]
-        repair_segments = {(0, 1), (1, 2), (2, 0)}
-
-        for p0, p1 in crossing_segments:
-            i0 = self._add_repair_point(repair_points, p0, tolerance)
-            i1 = self._add_repair_point(repair_points, p1, tolerance)
-            if i0 != i1:
-                repair_segments.add(tuple(sorted((i0, i1))))
-
-        if len(repair_points) <= 3:
-            return None, None
-
-        points_3d = np.asarray(repair_points, dtype=float)
-        points_2d = self._project_points_to_repair_plane(points_3d, basis)
-        segments = np.asarray(sorted(repair_segments), dtype=np.int32)
-
-        try:
-            import triangle as tr
-
-            result = tr.triangulate(
-                {
-                    "vertices": points_2d,
-                    "segments": segments,
-                },
-                "pQ",
-            )
-        except Exception as exc:
-            logger.warning("Triangle failed to locally repair skipped facet: %s", exc)
-            return None, None
-
-        if not result or "vertices" not in result or "triangles" not in result:
-            return None, None
-        new_points_2d = np.asarray(result["vertices"], dtype=float)
-        new_triangles = np.asarray(result["triangles"], dtype=np.int64)
-        if (
-            new_points_2d.ndim != 2
-            or new_triangles.ndim != 2
-            or len(new_triangles) == 0
-        ):
-            return None, None
-
-        new_points_3d = self._unproject_points_from_repair_plane(new_points_2d, basis)
-        old_normal = np.cross(
-            failed_coords[1, :3] - failed_coords[0, :3],
-            failed_coords[2, :3] - failed_coords[0, :3],
-        )
-        oriented_triangles = []
-        for tri in new_triangles[:, :3]:
-            tri = [int(tri[0]), int(tri[1]), int(tri[2])]
-            tri_coords = new_points_3d[tri]
-            normal = np.cross(
-                tri_coords[1] - tri_coords[0], tri_coords[2] - tri_coords[0]
-            )
-            if float(np.dot(normal, old_normal)) < 0.0:
-                tri[1], tri[2] = tri[2], tri[1]
-            oriented_triangles.append(tri)
-
-        return np.asarray(new_points_3d, dtype=float), np.asarray(
-            oriented_triangles, dtype=np.int64
-        )
-
-    def _apply_failed_facet_repair_patch(
-        self,
-        surface_idx: int,
-        tri_idx: int,
-        patch_vertices: np.ndarray,
-        patch_triangles: np.ndarray,
-        crossing_partners: List[str],
-    ) -> int:
-        """Replace a failed facet with a locally repaired triangulated patch."""
-        surface_data = self.tetra_surface_data.get(surface_idx)
-        if not surface_data:
-            return 0
-
-        vertices = np.asarray(surface_data.get("vertices", []), dtype=float)
-        triangles = np.asarray(surface_data.get("triangles", []), dtype=np.int64)
-        if (
-            vertices.ndim != 2
-            or triangles.ndim != 2
-            or not (0 <= tri_idx < len(triangles))
-        ):
-            return 0
-
-        original_vertex_count = len(vertices)
-        old_tri = triangles[tri_idx, :3].astype(int)
-        old_coords = vertices[old_tri, :3]
-        global_ids: List[int] = []
-        tolerance = self._failed_facet_match_tolerance(vertices)
-        for point in np.asarray(patch_vertices, dtype=float)[:, :3]:
-            old_distances = np.linalg.norm(old_coords - point, axis=1)
-            old_nearest = int(np.argmin(old_distances))
-            if float(old_distances[old_nearest]) <= tolerance:
-                global_ids.append(int(old_tri[old_nearest]))
-                continue
-
-            distances = np.linalg.norm(vertices[:, :3] - point, axis=1)
-            nearest_idx = int(np.argmin(distances)) if len(distances) else -1
-            if nearest_idx >= 0 and float(distances[nearest_idx]) <= tolerance:
-                global_ids.append(nearest_idx)
-            else:
-                global_ids.append(len(vertices))
-                vertices = np.vstack([vertices, point])
-
-        replacement_tris = np.asarray(
-            [[global_ids[int(idx)] for idx in tri[:3]] for tri in patch_triangles],
-            dtype=np.int64,
-        )
-        if len(replacement_tris) <= 1:
-            return 0
-
-        triangles_out = np.delete(triangles, tri_idx, axis=0)
-        triangles_out = np.vstack([triangles_out, replacement_tris])
-        surface_data["vertices"] = vertices
-        surface_data["triangles"] = triangles_out
-
-        facet_markers = np.asarray(surface_data.get("facet_markers", []))
-        if facet_markers.ndim == 1 and len(facet_markers) == len(triangles):
-            marker = facet_markers[int(tri_idx)]
-            facet_markers_out = np.delete(facet_markers, tri_idx, axis=0)
-            facet_markers_out = np.concatenate(
-                [
-                    facet_markers_out,
-                    np.full(len(replacement_tris), marker, dtype=facet_markers.dtype),
-                ]
-            )
-            surface_data["facet_markers"] = facet_markers_out
-
-        surface_data.setdefault("repaired_tetgen_facets", []).append(
-            {
-                "triangle_index": int(tri_idx),
-                "new_triangle_count": int(len(replacement_tris)),
-                "inserted_vertex_count": int(
-                    max(0, len(vertices) - original_vertex_count)
-                ),
-                "crossing_partners": list(crossing_partners),
-            }
-        )
-        return int(len(replacement_tris))
-
     def _refresh_tetra_loaded_surface_list(self) -> None:
         """Refresh the compact loaded-surface list after tetra input edits."""
         if not hasattr(self, "loaded_surfaces_list"):
@@ -21432,7 +21178,7 @@ segmentation, triangulation, and visualization.
             self.loaded_surfaces_list.addItem(item_text)
 
     def _repair_highlighted_tetgen_failed_facet(self, *_args) -> None:
-        """Locally split highlighted skipped TetGen facets along detected crossings."""
+        """Move facets TetGen rejected to valid positions without touching the PLC."""
         entries = list(getattr(self, "tetgen_failed_facet_entries", []) or [])
         if not entries:
             entries = self._read_tetgen_skipped_facet_entries()
@@ -21446,211 +21192,53 @@ segmentation, triangulation, and visualization.
             )
             return
 
-        matches = []
-        unresolved = []
-        for entry in entries:
-            surface_idx = self._resolve_failed_facet_surface_idx(entry)
-            if surface_idx is None:
-                unresolved.append((entry, "surface not loaded"))
-                continue
-            tri_idx, distance = self._find_matching_failed_facet_triangle(
-                surface_idx,
-                np.asarray(entry.get("coords", []), dtype=float),
-            )
-            if tri_idx is None:
-                unresolved.append(
-                    (
-                        entry,
-                        f"matching triangle not found (nearest distance={distance})",
-                    )
-                )
-                continue
-            matches.append((surface_idx, tri_idx, distance, entry))
+        surfaces = {
+            surface_idx: {
+                "vertices": np.asarray(data["vertices"], dtype=float),
+                "triangles": np.asarray(data["triangles"], dtype=np.int64),
+            }
+            for surface_idx, data in self.tetra_surface_data.items()
+            if len(data.get("vertices", [])) and len(data.get("triangles", []))
+        }
+        seeds = [np.asarray(entry["coords"], dtype=float) for entry in entries]
 
-        if not matches:
-            detail = "\n".join(
-                f"- {entry.get('surface_name', 'unknown')}: {reason}"
-                for entry, reason in unresolved[:5]
+        try:
+            from Pymeshit.facet_repair import repair_facet_positions
+
+            positions, report = self._run_mesh_task(
+                "Repairing facet positions...",
+                repair_facet_positions,
+                surfaces,
+                seeds,
             )
-            QMessageBox.warning(
-                self,
-                "Facet Not Found",
-                "The failed facet could not be matched to the current tetra input surface."
-                + (f"\n\n{detail}" if detail else ""),
+        except Exception as exc:
+            logger.error("Facet repair failed: %s", exc, exc_info=True)
+            QMessageBox.critical(
+                self, "Repair Failed", f"Could not repair the facets:\n{exc}"
             )
             return
 
-        repair_plan = []
-        for surface_idx, tri_idx, _distance, entry in matches:
-            surface_data = self.tetra_surface_data.get(surface_idx)
-            if not surface_data:
-                unresolved.append((entry, "surface data missing"))
-                continue
-            vertices = np.asarray(surface_data.get("vertices", []), dtype=float)
-            triangles = np.asarray(surface_data.get("triangles", []), dtype=np.int64)
-            if (
-                vertices.ndim != 2
-                or triangles.ndim != 2
-                or not (0 <= tri_idx < len(triangles))
-            ):
-                unresolved.append((entry, "triangle index is no longer valid"))
-                continue
-
-            failed_coords = vertices[triangles[int(tri_idx), :3], :3]
-            crossing_segments, crossing_partners, crossing_details = (
-                self._collect_failed_facet_crossing_segments(
-                    surface_idx,
-                    int(tri_idx),
-                )
-            )
-            if not crossing_segments:
-                unresolved.append((entry, "no local crossing segment found"))
-                continue
-
-            tolerance = self._failed_facet_match_tolerance(vertices)
-            patch_vertices, patch_triangles = (
-                self._triangulate_failed_facet_repair_patch(
-                    failed_coords,
-                    crossing_segments,
-                    tolerance,
-                )
-            )
-            if (
-                patch_vertices is None
-                or patch_triangles is None
-                or len(patch_triangles) <= 1
-            ):
-                unresolved.append((entry, "local constrained retriangulation failed"))
-                continue
-
-            repair_plan.append(
-                {
-                    "surface_idx": int(surface_idx),
-                    "tri_idx": int(tri_idx),
-                    "patch_vertices": patch_vertices,
-                    "patch_triangles": patch_triangles,
-                    "crossing_partners": crossing_partners,
-                    "entry": entry,
-                    "role": "failed",
-                }
-            )
-
-            partner_groups: Dict[Tuple[int, int], Dict[str, Any]] = {}
-            failed_name = surface_data.get("name", f"Surface_{surface_idx}")
-            for detail in crossing_details:
-                other_surface_idx = int(detail["surface_idx"])
-                other_tri_idx = int(detail["tri_idx"])
-                if other_surface_idx not in getattr(self, "tetra_surface_data", {}):
-                    continue
-                key = (other_surface_idx, other_tri_idx)
-                group = partner_groups.setdefault(
-                    key,
-                    {
-                        "surface_idx": other_surface_idx,
-                        "tri_idx": other_tri_idx,
-                        "segments": [],
-                        "crossing_partners": [failed_name],
-                    },
-                )
-                group["segments"].append(detail["segment"])
-
-            for group in partner_groups.values():
-                other_data = self.tetra_surface_data.get(group["surface_idx"])
-                if not other_data:
-                    continue
-                other_vertices = np.asarray(other_data.get("vertices", []), dtype=float)
-                other_triangles = np.asarray(
-                    other_data.get("triangles", []), dtype=np.int64
-                )
-                other_tri_idx = int(group["tri_idx"])
-                if (
-                    other_vertices.ndim != 2
-                    or other_triangles.ndim != 2
-                    or not (0 <= other_tri_idx < len(other_triangles))
-                ):
-                    continue
-                other_coords = other_vertices[other_triangles[other_tri_idx, :3], :3]
-                other_patch_vertices, other_patch_triangles = (
-                    self._triangulate_failed_facet_repair_patch(
-                        other_coords,
-                        group["segments"],
-                        self._failed_facet_match_tolerance(other_vertices),
-                    )
-                )
-                if (
-                    other_patch_vertices is None
-                    or other_patch_triangles is None
-                    or len(other_patch_triangles) <= 1
-                ):
-                    continue
-                repair_plan.append(
-                    {
-                        "surface_idx": int(group["surface_idx"]),
-                        "tri_idx": other_tri_idx,
-                        "patch_vertices": other_patch_vertices,
-                        "patch_triangles": other_patch_triangles,
-                        "crossing_partners": group["crossing_partners"],
-                        "entry": entry,
-                        "role": "partner",
-                    }
-                )
-
-        if not repair_plan:
-            detail = "\n".join(
-                f"- {entry.get('surface_name', 'unknown')}: {reason}"
-                for entry, reason in unresolved[:6]
-            )
+        logger.info("Facet repair: %s", report.summary())
+        if not report.moved_by_surface:
             QMessageBox.warning(
                 self,
                 "Repair Failed",
-                "No local repair patch could be built for the skipped facet."
-                + (f"\n\n{detail}" if detail else ""),
+                "No facet could be moved. The crossing triangles only use PLC "
+                "vertices, surface boundaries or model walls, which are kept fixed.\n\n"
+                "Use 'Remove Highlighted' as a fallback, or re-mesh the surface.",
             )
             return
 
-        surface_names = sorted(
-            {
-                self.tetra_surface_data[item["surface_idx"]].get(
-                    "name", f"Surface_{item['surface_idx']}"
-                )
-                for item in repair_plan
-            }
-        )
-        failed_patch_count = sum(
-            1 for item in repair_plan if item.get("role") == "failed"
-        )
-        partner_patch_count = len(repair_plan) - failed_patch_count
-        confirm = QMessageBox.question(
-            self,
-            "Repair Failed Facet",
-            f"Repair {failed_patch_count} skipped TetGen facet(s) and "
-            f"{partner_patch_count} local crossing neighbor facet(s) by constrained splitting?\n\n"
-            f"Surface(s): {', '.join(surface_names)}\n\n"
-            "This keeps the surface closed and edits only the current tetra input in memory. "
-            "Reloading surfaces restores the original mesh.",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.Yes,
-        )
-        if confirm != QMessageBox.Yes:
-            return
-
-        repaired_count = 0
-        new_triangle_count = 0
-        for item in sorted(
-            repair_plan,
-            key=lambda value: (value["surface_idx"], value["tri_idx"]),
-            reverse=True,
-        ):
-            count = self._apply_failed_facet_repair_patch(
-                item["surface_idx"],
-                item["tri_idx"],
-                item["patch_vertices"],
-                item["patch_triangles"],
-                item["crossing_partners"],
+        names = []
+        for surface_idx, moved in report.moved_by_surface.items():
+            data = self.tetra_surface_data[surface_idx]
+            vertices = np.array(data["vertices"], dtype=float)
+            vertices[:, :3] = positions[surface_idx]
+            data["vertices"] = vertices
+            data.setdefault("repaired_tetgen_facets", []).append(
+                {"moved_vertices": int(moved)}
             )
-            if count > 1:
-                repaired_count += 1
-                new_triangle_count += count
+            names.append(data.get("name", f"Surface_{surface_idx}"))
 
         self.tetgen_failed_facet_entries = []
         if hasattr(self, "remove_failed_facet_btn"):
@@ -21660,19 +21248,30 @@ segmentation, triangulation, and visualization.
         self._clear_tetgen_failed_facet_actors()
         self._refresh_tetra_loaded_surface_list()
         self._visualize_loaded_surfaces(reset_camera=False)
+        self.statusBar().showMessage(f"Facet repair: {report.summary()}")
 
-        if repaired_count:
-            self.statusBar().showMessage(
-                f"Repaired {repaired_count} local facet patch(es) as {new_triangle_count} triangles"
-            )
+        details = (
+            f"Surface(s): {', '.join(sorted(names))}\n"
+            f"Crossing triangle pairs: {report.initial_crossings} -> "
+            f"{report.remaining_crossings}\n"
+            f"Vertices moved: {report.moved_vertices} "
+            f"(largest move {report.largest_move:.2f})\n\n"
+            "PLC vertices, boundaries and walls were not moved. "
+            "Reloading surfaces restores the original mesh."
+        )
+        if report.resolved:
             QMessageBox.information(
                 self,
-                "Facet Repaired",
-                f"Repaired {repaired_count} local facet patch(es) by constrained splitting.\n\n"
-                "Run Generate Tetrahedral Mesh again to retry.",
+                "Facets Repaired",
+                f"{details}\n\nRun Generate Tetrahedral Mesh again.",
             )
         else:
-            QMessageBox.warning(self, "Repair Failed", "No failed facet was repaired.")
+            QMessageBox.warning(
+                self,
+                "Partially Repaired",
+                f"{details}\n\nSome crossings remain. Run Generate Tetrahedral Mesh "
+                "again to highlight them, or use 'Remove Highlighted' as a fallback.",
+            )
 
     def _remove_highlighted_tetgen_failed_facet(self, *_args) -> None:
         """Remove highlighted skipped TetGen facet triangles from current tetra input."""
@@ -22843,7 +22442,7 @@ segmentation, triangulation, and visualization.
                 "TetGen Failure",
                 "Failed to generate tetrahedral mesh.\n\n"
                 "If TetGen reported a skipped facet, it has been highlighted in the Tetra Mesh 3D view. "
-                "Try 'Repair Highlighted' first. If that cannot build a local split, use 'Remove Highlighted' as a fallback.",
+                "Try 'Repair Highlighted' first. If crossings remain, use 'Remove Highlighted' as a fallback.",
             )
 
         self.statusBar().showMessage("Tetrahedral meshing complete.")

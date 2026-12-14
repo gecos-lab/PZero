@@ -4077,6 +4077,16 @@ class View3D(ViewVTK):
         # Add to menu
         self.menuMeshTools.addAction(self.actionMeshSlicer)
 
+        self.actionHorizonCrossings = QAction("Horizon crossing inspector", self)
+        self.actionHorizonCrossings.triggered.connect(self.show_horizon_crossing_dialog)
+        self.menuMeshTools.addAction(self.actionHorizonCrossings)
+
+    def show_horizon_crossing_dialog(self):
+        """Open the horizon crossing inspector (gap colouring, crossing lines, explode)."""
+        from ..helpers.horizon_crossings import open_horizon_crossing_dialog
+
+        open_horizon_crossing_dialog(self)
+
     def _resolve_extend_surface_selection(self):
         """Find the single selected geological entity in the table or 3D view."""
         selected = []
