@@ -4152,19 +4152,39 @@ class View3D(ViewVTK):
 
     def _cleanup_extend_surface_preview(self):
         self.plotter.remove_actor("_extend_surface_preview", render=False)
+        self.plotter.remove_actor("_extend_surface_preview_edge", render=False)
         self.plotter.render()
 
-    def _show_extend_surface_preview(self, uid, vtk_obj):
+    def _show_extend_surface_preview(self, uid, vtk_obj, outline=False):
         self.plotter.remove_actor("_extend_surface_preview", render=False)
+        self.plotter.remove_actor("_extend_surface_preview_edge", render=False)
         if vtk_obj is not None:
             self.plotter.add_mesh(
                 vtk_obj,
                 name="_extend_surface_preview",
                 color="cyan",
-                opacity=0.5,
+                opacity=0.35 if outline else 0.5,
                 pickable=False,
                 render=False,
             )
+            if outline:
+                # boundary dilation moves the existing boundary: show the new boundary line
+                edge = pv.wrap(vtk_obj).extract_feature_edges(
+                    boundary_edges=True,
+                    feature_edges=False,
+                    manifold_edges=False,
+                    non_manifold_edges=False,
+                )
+                if edge.n_cells:
+                    self.plotter.add_mesh(
+                        edge,
+                        name="_extend_surface_preview_edge",
+                        color="cyan",
+                        line_width=5,
+                        render_lines_as_tubes=True,
+                        pickable=False,
+                        render=False,
+                    )
         self.plotter.render()
 
     def open_extend_surface_dialog(self):
@@ -4231,7 +4251,7 @@ class View3D(ViewVTK):
         mode_combo.setToolTip(
             "Directional: grow the selected boundaries toward a geological "
             "direction, following the local surface slope.\n"
-            "Boundary dilation: grow every open edge outward by 1 unit per iteration."
+            "Boundary dilation: move every open edge outward by the distance, in steps."
         )
         method_layout.addWidget(mode_combo)
         live_preview_check = QCheckBox("Live preview", method_group)
@@ -4307,11 +4327,25 @@ class View3D(ViewVTK):
         # --- Boundary dilation ----------------------------------------------
         dilation_group = QGroupBox("Boundary dilation", dialog)
         dilation_form = QFormLayout(dilation_group)
+        dilation_distance_spin = QDoubleSpinBox(dilation_group)
+        dilation_distance_spin.setDecimals(1)
+        dilation_distance_spin.setRange(0.0, 1e9)
+        dilation_distance_spin.setSingleStep(max(round(default_distance / 10.0, 1), 1.0))
+        # Boundary dilation only moves the boundary vertices (the edge triangles stretch), so keep
+        # the default modest: a fifth of the directional default.
+        dilation_distance_spin.setValue(round(default_distance / 5.0, 1))
+        dilation_distance_spin.setToolTip(
+            "Total distance every open edge moves outwards, parallel to its boundary triangles."
+        )
+        dilation_form.addRow("Distance:", dilation_distance_spin)
         iterations_spin = QSpinBox(dilation_group)
-        iterations_spin.setRange(1, 2_147_483_647)
-        iterations_spin.setValue(1)
-        iterations_spin.setToolTip("Each iteration grows every open edge by 1 unit.")
-        dilation_form.addRow("Iterations:", iterations_spin)
+        iterations_spin.setRange(1, 1000)
+        iterations_spin.setValue(10)
+        iterations_spin.setToolTip(
+            "The distance is applied in this many steps (distance / steps each); "
+            "more steps follow the boundary shape more smoothly."
+        )
+        dilation_form.addRow("Steps:", iterations_spin)
         if is_surface:
             layout.addWidget(dilation_group)
 
@@ -4349,9 +4383,13 @@ class View3D(ViewVTK):
 
         def build(preview):
             if mode_combo.currentData() == "dilation":
+                steps = iterations_spin.value()
+                tol = float(dilation_distance_spin.value()) / steps
+                if tol <= 0.0:
+                    return None
                 out_obj = vtk_obj
-                for _ in range(iterations_spin.value()):
-                    out_obj = out_obj.boundary_dilation(tol=1.0)
+                for _ in range(steps):
+                    out_obj = out_obj.boundary_dilation(tol=tol)
                 return out_obj
             builder = (
                 self._build_extension_preview_geometry
@@ -4371,7 +4409,17 @@ class View3D(ViewVTK):
             if not live_preview_check.isChecked():
                 self._cleanup_extend_surface_preview()
                 return
-            self._show_extend_surface_preview(uid=uid, vtk_obj=build(preview=True))
+            try:
+                preview_obj = build(preview=True)
+            except Exception as exc:
+                self.print_terminal(f"Extend surface preview failed: {exc}")
+                self._cleanup_extend_surface_preview()
+                return
+            self._show_extend_surface_preview(
+                uid=uid,
+                vtk_obj=preview_obj,
+                outline=mode_combo.currentData() == "dilation",
+            )
 
         def apply_preset():
             values = preset_trend_plunge(preset_combo.currentData())
@@ -4413,6 +4461,7 @@ class View3D(ViewVTK):
         side_combo.currentIndexChanged.connect(update_preview)
         mode_combo.currentIndexChanged.connect(update_preview)
         iterations_spin.valueChanged.connect(update_preview)
+        dilation_distance_spin.valueChanged.connect(update_preview)
         live_preview_check.toggled.connect(update_preview)
 
         def apply_extension():

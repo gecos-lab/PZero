@@ -8,17 +8,19 @@ Interpretation grids (e.g. Petrel horizons) are continuous across faults: near t
 drapes down the fault plane as an interpolated ramp, almost parallel to the fault and to the other
 horizons, and that geometry cannot be meshed.
 
-1. Box: one box per fault, with vertical walls parallel to the fault trace (the centre line of the
-   fault's map footprint, smoothed) and a flat top and bottom. Its six faces are set in the dialog
+1. Box: one box per fault. Its two long walls are parallel to the fault: at every station along
+   strike the fault is approximated by a straight line in depth (smoothed along strike) and the walls
+   are offset horizontally from it, so in section the box is a parallelogram that follows the fault
+   dip and does not cut the horizons more than needed. Flat top and bottom, ends across strike. Its six faces are set in the dialog
    (footwall wall, hanging-wall wall, along-strike start and end, top, bottom), live in the view;
    "Auto-fit" sets them from the ramps found on the selected horizons. Only horizon parts INSIDE
    the box are removed; everything outside keeps its original vertices.
-2. Extension: from the two long walls only, each block is grown back as a planar strip (following
-   the idea of TriSurf.boundary_dilation, A. Bistacchi: the cut edge moves outwards in the plane of
-   the horizon). Each edge vertex gets one fixed direction - straight across the box, with the
-   slope of a plane fitted to the intact horizon behind it (max 30 degrees). Its length is
-   automatic: through the fault plus the overshoot, and the strip never leaves the box (far wall,
-   top, bottom).
+2. Rebuild: the horizon is not torn apart and re-meshed. For each block (hanging wall, footwall)
+   the horizon vertices inside the box keep their map position and get the z of the straight
+   continuation of that block: a plane anchored on the block's own edge at the box wall, with the
+   dip of the intact horizon behind it (max 30 degrees). Each block is then trimmed just past the
+   fault (overshoot). So every block stays joined to its original surface, follows its original dip
+   up to the fault, and the change fades out at the two box ends (blend), where the fault dies out.
 
 New <name>_HW / <name>_FW entities are created; the original entities are never changed.
 """
@@ -60,7 +62,6 @@ RAMP_DIP = 15.0
 CONTACT_DIST = 25.0  # auto-fit: horizon points this close to the fault always count
 MIN_RAMP_LENGTH = 1000.0  # auto-fit: shorter contacts along strike are ignored
 LINE_EXT = 4000.0  # the fault guide line is extended straight by this much past each tip
-MAX_EXTENSION = 3000.0
 
 
 # ------------------------------------------------------------------------------------------------
@@ -133,7 +134,48 @@ def prepare_fault(fault, origin: np.ndarray) -> dict:
     # hanging wall = the side the fault dips towards
     _, i = fd["tree"].query(np.asarray(f.cell_centers().points)[:, :2])
     fd["hw_c"] = 1.0 if np.sum(np.sum(n_up[:, :2] * nrm[i], axis=1) * areas) >= 0 else -1.0
+    # fault profile: per station along strike, the fault's across position as a straight line in
+    # depth, c = c0 + k * z (smoothed along strike). The box walls are parallel to it, so in section
+    # the box is a parallelogram that follows the fault dip.
+    fa_, fc_ = along_across(np.asarray(f.points), fd)
+    fz_ = np.asarray(f.points[:, 2])
+    st = np.arange(fd["a_start"], fd["a_start"] + fd["length"] + 1.0, 250.0)
+    c0 = np.full(len(st), np.nan)
+    kk = np.zeros(len(st))
+    for j, a in enumerate(st):
+        m = np.abs(fa_ - a) < 400.0
+        if m.sum() < 3:
+            continue
+        if np.ptp(fz_[m]) > 50.0:
+            kk[j], c0[j] = np.polyfit(fz_[m], fc_[m], 1)
+        else:
+            c0[j] = fc_[m].mean()
+    ok = ~np.isnan(c0)
+    if ok.any():
+        c0 = np.interp(st, st[ok], c0[ok])
+        kk = np.interp(st, st[ok], kk[ok])
+        kz = np.median(fz_)  # smooth the position at mid depth and the slope separately
+        cm = c0 + kk * kz
+        for _ in range(3):
+            cm = _running_mean(cm, 3)
+            kk = _running_mean(kk, 3)
+        c0 = cm - kk * kz
+    else:
+        c0 = np.zeros(len(st))
+    fd["prof_a"], fd["prof_c0"], fd["prof_k"] = st, c0, kk
     return fd
+
+
+def _running_mean(x, k):
+    if len(x) < 2 * k + 1:
+        return np.full_like(x, x.mean())
+    pad = np.r_[np.repeat(x[:1], k), x, np.repeat(x[-1:], k)]
+    return np.convolve(pad, np.ones(2 * k + 1) / (2 * k + 1), mode="valid")
+
+
+def fault_c(fd: dict, a, z):
+    """Across-strike position of the fault (straight-in-depth profile) at along-strike a and depth z."""
+    return np.interp(a, fd["prof_a"], fd["prof_c0"]) + np.interp(a, fd["prof_a"], fd["prof_k"]) * z
 
 
 def along_across(points: np.ndarray, fd: dict):
@@ -169,7 +211,7 @@ def ramp_points(hp: dict, fd: dict):
     a, c = along_across(P[ramp], fd)
     if np.ptp(a) < MIN_RAMP_LENGTH:
         return None
-    return a, c, P[ramp, 2]
+    return a, c - fault_c(fd, a, P[ramp, 2]), P[ramp, 2]
 
 
 def auto_box(fd: dict, horizons: List[dict], margin: float = 100.0) -> Optional[dict]:
@@ -202,8 +244,9 @@ def box_grid(fd: dict, box: dict, origin: np.ndarray, grid: Optional[pv.Structur
     Z = np.empty((n, 2, 2))
     for j, cc in enumerate((box["lo"], box["hi"])):
         for k, z in enumerate((box["z0"], box["z1"])):
-            X[:, j, k] = base[:, 0] + cc * nrm[:, 0] + origin[0]
-            Y[:, j, k] = base[:, 1] + cc * nrm[:, 1] + origin[1]
+            cw = cc + fault_c(fd, a, z)  # walls parallel to the fault profile
+            X[:, j, k] = base[:, 0] + cw * nrm[:, 0] + origin[0]
+            Y[:, j, k] = base[:, 1] + cw * nrm[:, 1] + origin[1]
             Z[:, j, k] = z + origin[2]
     new = pv.StructuredGrid(X, Y, Z)
     if grid is None:
@@ -213,7 +256,7 @@ def box_grid(fd: dict, box: dict, origin: np.ndarray, grid: Optional[pv.Structur
 
 
 def box_field(a, c, z, box):
-    """< 0 inside the box. Returns (g, on_long_wall, side) with side = sign of c from the box middle."""
+    """c: across distance from the fault (at the same depth). < 0 inside the box. Returns (g, on_long_wall, side) with side = sign of c from the box middle."""
     g_c = np.maximum(box["lo"] - c, c - box["hi"])
     g_o = np.maximum.reduce([box["a0"] - a, a - box["a1"], box["z0"] - z, z - box["z1"]])
     side = np.sign(c - 0.5 * (box["lo"] + box["hi"]))
@@ -221,166 +264,175 @@ def box_field(a, c, z, box):
     return np.maximum(g_c, g_o), g_c >= g_o, side
 
 
-def _components(n_points: int, tris: np.ndarray) -> np.ndarray:
-    """Connected-component label per triangle."""
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
-
-    i = np.r_[tris[:, 0], tris[:, 1], tris[:, 2]]
-    j = np.r_[tris[:, 1], tris[:, 2], tris[:, 0]]
-    A = coo_matrix((np.ones(len(i)), (i, j)), shape=(n_points, n_points))
-    _, lab = connected_components(A, directed=False)
-    return lab[tris[:, 0]]
-
-
-def _front_edges(tris: np.ndarray, cut: np.ndarray) -> np.ndarray:
-    """Directed boundary edges (a, b, opposite vertex) whose two ends are on the cut."""
-    d = np.vstack([tris[:, [0, 1, 2]], tris[:, [1, 2, 0]], tris[:, [2, 0, 1]]])
-    key = np.sort(d[:, :2], axis=1)
-    _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
-    bnd = d[cnt[inv.ravel()] == 1]
-    return bnd[cut[bnd[:, 0]] & cut[bnd[:, 1]]]
-
-
-
-def extend_front(points: np.ndarray, tris: np.ndarray, front: np.ndarray, dmap: np.ndarray,
-                 room: np.ndarray, zlo: np.ndarray, zhi: np.ndarray, length_fn, h: float, radius: float = 500.0, max_dip: float = 30.0,
-                 smooth_iter: int = 5, min_chain: int = 6):
-    """
-    Planar extension of the cut edge (boundary dilation with one fixed direction per vertex).
-    front: directed boundary edges (a, b, c). dmap: unit map direction per point (across the box,
-    towards the fault). room: horizontal distance to the far wall of the box per point; zlo/zhi: box
-    bottom/top per point (the strip never leaves the box). The dip of each direction is the
-    slope of a plane fitted to the intact horizon within `radius` of the vertex (capped at max_dip),
-    so the new strip continues the horizon straight. length_fn(points, dirs) gives the length.
-    Rows of triangles are added from the edge out to that length, all with the same direction, so
-    the extension is a straight ruled strip: it cannot curl or make fins.
-    Returns (points, tris, is_new_point, end_points).
-    """
-    n0 = len(points)
-    empty = (points, tris, np.zeros(n0, dtype=bool), np.zeros((0, 3)))
-    if len(front) == 0:
-        return empty
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
-
-    front_all = front
-    # an edge whose two ends would extend in different directions (corner of the cut) is skipped
-    front = front[np.sum(dmap[front[:, 0]] * dmap[front[:, 1]], axis=1) > 0.9]
-    # and an edge whose surface lies on the extension side (it would fold back over the horizon)
-    out_xy = 0.5 * (points[front[:, 0], :2] + points[front[:, 1], :2]) - points[front[:, 2], :2]
-    front = front[np.sum(out_xy * dmap[front[:, 0]], axis=1) > 0]
-    if len(front) == 0:
-        return empty
-    v = np.unique(front[:, :2])
-    loc = np.searchsorted(v, front[:, :2])
-    _, lab = connected_components(coo_matrix((np.ones(len(front)), (loc[:, 0], loc[:, 1])),
-                                             shape=(len(v), len(v))), directed=False)
-    front = front[np.bincount(lab)[lab[loc[:, 0]]] >= min_chain]
-    if len(front) == 0:
-        return empty
-    # put back skipped edges whose two ends are extended anyway (otherwise the strip has holes)
-    keep = np.unique(front[:, :2])
-    back = front_all[np.isin(front_all[:, 0], keep) & np.isin(front_all[:, 1], keep)]
-    front = np.unique(np.vstack([front, back]), axis=0)
-    verts = np.unique(front[:, :2])
-    ia = np.searchsorted(verts, front[:, 0])
-    ib = np.searchsorted(verts, front[:, 1])
-    Pv = points[verts]
-
-    def smooth(x):
-        for _ in range(smooth_iter):
-            acc, cnt = x.copy(), np.ones(len(x))
-            np.add.at(acc, ia, x[ib]); np.add.at(cnt, ia, 1)
-            np.add.at(acc, ib, x[ia]); np.add.at(cnt, ib, 1)
-            x = acc / (cnt if x.ndim == 1 else cnt[:, None])
-        return x
-
-    dm = smooth(np.asarray(dmap[verts], dtype=np.float64))
-    dm /= np.maximum(np.linalg.norm(dm, axis=1, keepdims=True), 1e-12)
-    # local slope of the intact horizon along the extension direction
-    tree = cKDTree(points[:, :2])
-    slope = np.zeros(len(verts))
-    for i, ix in enumerate(tree.query_ball_point(Pv[:, :2], r=radius)):
-        if len(ix) >= 6:
-            Q = points[ix]
-            A = np.c_[Q[:, 0] - Pv[i, 0], Q[:, 1] - Pv[i, 1], np.ones(len(Q))]
-            g = np.linalg.lstsq(A, Q[:, 2], rcond=None)[0]
-            slope[i] = g[0] * dm[i, 0] + g[1] * dm[i, 1]
-    tmax = np.tan(np.radians(max_dip))
-    slope = np.clip(smooth(slope), -tmax, tmax)
-    d3 = np.c_[dm, slope]
-    d3 /= np.linalg.norm(d3, axis=1, keepdims=True)
-    # room inside the box along each direction: far wall, top, bottom
-    cap = np.maximum(room[verts], 0.0) * np.sqrt(1.0 + slope ** 2)
-    dz = d3[:, 2]
-    zc = np.where(dz < -1e-9, (Pv[:, 2] - zlo[verts]) / np.maximum(-dz, 1e-9),
-                  np.where(dz > 1e-9, (zhi[verts] - Pv[:, 2]) / np.maximum(dz, 1e-9), np.inf))
-    cap = np.minimum(cap, np.maximum(zc, 0.0))
-    L = np.asarray(length_fn(Pv, d3), dtype=np.float64)
-    L = np.minimum(smooth(np.minimum(L, cap)), cap)
-    if not np.any(L > 0.25 * h):
-        return empty
-    L = np.maximum(L, np.minimum(0.5 * h, cap))
-    # neighbouring lengths may differ by at most the edge length between them (no skewed slivers)
-    elen = np.linalg.norm(Pv[ia] - Pv[ib], axis=1)
-    for _ in range(100):
-        L0 = L.copy()
-        np.minimum.at(L, ia, L[ib] + elen)
-        np.minimum.at(L, ib, L[ia] + elen)
-        if np.allclose(L, L0):
-            break
-    nsteps = max(1, int(np.ceil(L.max() / max(h, 1e-9))))
-    allP = [points]
-    T = [tris]
-    a, b = front[:, 0], front[:, 1]
-    for k in range(1, nsteps + 1):
-        base = n0 + (k - 1) * len(verts)
-        allP.append(Pv + (k / nsteps) * L[:, None] * d3)
-        a2, b2 = base + ia, base + ib
-        T.append(np.c_[b, a, a2])
-        T.append(np.c_[b, a2, b2])
-        a, b = a2, b2
-    allP = np.vstack(allP)
-    is_new = np.zeros(len(allP), dtype=bool)
-    is_new[n0:] = True
-    return allP, np.vstack(T), is_new, allP[-len(verts):]
+def _fault_side_distance(fd, points, a, c):
+    """Signed distance of points from the fault: the real fault surface where the closest fault point
+    is inside the surface, the fault's dip profile (horizontal distance) past its edges and tips,
+    where the distance to an open surface has no reliable side. Sign: + on the side of +c."""
+    fm = fd["mesh"]
+    if "edge_tree" not in fd:
+        e = fm.extract_feature_edges(boundary_edges=True, feature_edges=False, manifold_edges=False,
+                                     non_manifold_edges=False)
+        ep = [np.asarray(e.points)]
+        if e.n_cells:  # densify the edge so the distance to it is exact enough
+            L = e.lines.reshape(-1, 3)[:, 1:]
+            for f in np.linspace(0.1, 0.9, 9):
+                ep.append(e.points[L[:, 0]] * (1 - f) + e.points[L[:, 1]] * f)
+        fd["edge_tree"] = cKDTree(np.vstack(ep))
+        # orientation of the surface normal relative to +c
+        n = fm.cell_data["Normals"] if "Normals" in fm.cell_data else fm.compute_normals(
+            cell_normals=True, point_normals=False)["Normals"]
+        _, i = fd["tree"].query(np.asarray(fm.cell_centers().points)[:, :2])
+        fd["mesh_sign"] = 1.0 if np.sum(np.sum(n[:, :2] * fd["nrm"][i], axis=1)) >= 0 else -1.0
+    prof = c - fault_c(fd, a, points[:, 2])
+    sd = np.asarray(pv.PolyData(points).compute_implicit_distance(fm)["implicit_distance"]) * fd["mesh_sign"]
+    _, cp = fm.find_closest_cell(points, return_closest_point=True)
+    d_edge, _ = fd["edge_tree"].query(cp)
+    return np.where(d_edge > 60.0, sd, prof)
 
 
-def _fault_crossing(points, dirs, fault_meshes, past, max_len=MAX_EXTENSION, ds=25.0):
-    """Distance along each ray (point + t * dir) to the first fault it crosses, plus `past`.
-    0 where no fault is crossed within max_len."""
-    t = np.arange(0.0, max_len + ds, ds)
-    best = np.full(len(points), np.inf)
-    Q = points[:, None, :] + t[None, :, None] * dirs[:, None, :]
-    for fm in fault_meshes:
-        sd = np.asarray(pv.PolyData(Q.reshape(-1, 3)).compute_implicit_distance(fm)["implicit_distance"])
-        sd = sd.reshape(len(points), len(t))
-        flip = np.sign(sd) != np.sign(sd[:, :1])
-        hit = flip.any(axis=1)
-        j = np.argmax(flip, axis=1)
-        # linear interpolation of the crossing between samples j-1 and j
-        s0 = sd[np.arange(len(points)), np.maximum(j - 1, 0)]
-        s1 = sd[np.arange(len(points)), j]
-        tc = t[np.maximum(j - 1, 0)] + ds * np.abs(s0) / np.maximum(np.abs(s0) + np.abs(s1), 1e-9)
-        best = np.where(hit, np.minimum(best, tc), best)
-    ok = np.isfinite(best)
+def _fill_smooth(st, x, k=2, passes=3):
+    """Fill NaN stations by interpolation, then smooth along strike."""
+    ok = ~np.isnan(x)
     if not ok.any():
-        return np.zeros(len(points))
-    if not ok.all():  # rays that miss (e.g. at a fault tip) take the length of the nearest ray that hits
-        _, i = cKDTree(points[ok]).query(points[~ok])
-        best[~ok] = best[ok][i]
-    return best + past
+        return None
+    x = np.interp(st, st[ok], x[ok])
+    for _ in range(passes):
+        x = _running_mean(x, k)
+    return x
 
+
+def _block(P, F, ext, fd, box, fmesh, S, overshoot, max_dip, fit_radius, taper, h):
+    """
+    One block (side S of the box middle) of a horizon cut by one box.
+    The horizon is NOT re-triangulated: its vertices inside the box keep their map position and get a
+    new z from the plane that continues the intact block straight from the box wall (anchored on the
+    wall, slope measured on the intact horizon behind it). The block is then trimmed where it has
+    crossed the fault by `overshoot`. Near the box ends the change is tapered to zero, so the block
+    joins the original horizon there without a step.
+    Returns (points, tris, ext, info) or None.
+    """
+    a, c = along_across(P, fd)
+    cr = c - fault_c(fd, a, P[:, 2])
+    g, on_long, side = box_field(a, cr, P[:, 2], box)
+    free = g < 0
+    fixed = (~free) & (side == S)
+    tri = F[np.all((free | fixed)[F], axis=1)]
+    if len(tri) < 10 or not fixed[np.unique(tri)].any():
+        return None
+    mid = 0.5 * (box["lo"] + box["hi"])
+    wc = box["hi"] if S > 0 else box["lo"]
+    # vertices of this block on its long wall (the cut edge the plane starts from)
+    e = np.r_[tri[:, [0, 1]], tri[:, [1, 2]], tri[:, [2, 0]]]
+    adj = np.zeros(len(P), dtype=bool)
+    adj[e[free[e[:, 0]] & fixed[e[:, 1]], 1]] = True
+    adj[e[free[e[:, 1]] & fixed[e[:, 0]], 0]] = True
+    wall = adj & on_long & (a >= box["a0"]) & (a <= box["a1"])
+
+    step = max(2.0 * h, 100.0)
+    st = np.arange(box["a0"], box["a1"] + step, step)
+    w = np.ones(len(P))
+    if taper > 0:
+        w = np.clip(np.minimum(a - box["a0"], box["a1"] - a) / taper, 0.0, 1.0)
+    # past the fault tips there is no fault: the change fades out there too (the throw dies out)
+    beyond = np.maximum(fd["a_start"] - a, a - (fd["a_start"] + fd["length"]))
+    w = np.minimum(w, np.clip(1.0 - beyond / max(taper, step), 0.0, 1.0))
+    z_new = P[:, 2].copy()
+    info = {"moved": 0.0, "short": 0.0}
+    if wall.sum() >= 3:
+        # wall line (map across position and z along strike)
+        cw = np.full(len(st), np.nan)
+        zw = np.full(len(st), np.nan)
+        for j, s in enumerate(st):
+            m = wall & (np.abs(a - s) <= step)
+            if m.any():
+                cw[j], zw[j] = c[m].mean(), P[m, 2].mean()
+        cw = _fill_smooth(st, cw, k=1, passes=2)
+        zw = _fill_smooth(st, zw, k=1, passes=2)
+        # slope dz/dc of the intact block behind the wall
+        behind = fixed & (S * (cr - wc) > 0) & (S * (cr - wc) <= fit_radius)
+        half = max(0.5 * fit_radius, step)
+        pc = np.full(len(st), np.nan)
+        for j, s in enumerate(st):
+            m = behind & (np.abs(a - s) <= half)
+            if m.sum() >= 6:
+                A = np.c_[np.ones(m.sum()), c[m] - c[m].mean(), a[m] - s]
+                pc[j] = np.linalg.lstsq(A, P[m, 2], rcond=None)[0][1]
+        pc = _fill_smooth(st, pc)
+        if pc is None:
+            pc = np.zeros(len(st))
+        tmax = np.tan(np.radians(max_dip))
+        pc = np.clip(pc, -tmax, tmax)
+        fa = a[free]
+        z_ext = np.interp(fa, st, zw) + np.interp(fa, st, pc) * (c[free] - np.interp(fa, st, cw))
+        # the block's own side of the fault, and the horizontal distance from the fault (its dip
+        # profile, which also continues past the fault tips, where the fault surface itself ends)
+        own = float(np.sign(np.median(cr[wall]))) or S
+        sd_e = _fault_side_distance(fd, np.c_[P[free, :2], z_ext], fa, c[free])
+        # where the straight continuation does not reach the fault inside the box (box too narrow)
+        # the horizon is not split: keep the original there, tapered along strike
+        js = np.clip(np.round((fa - box["a0"]) / step).astype(int), 0, len(st) - 1)
+        crossed = np.zeros(len(st), dtype=bool)
+        crossed[js[own * sd_e < 0]] = True
+        cnt = np.bincount(js, minlength=len(st))
+        has = cnt > 0
+        # stations with only a few points (edge of the horizon data) do not count
+        bad_st = (cnt >= max(3, 0.25 * np.median(cnt[has]))) & ~crossed
+        info["short"] = float(bad_st.sum()) / max(1, has.sum()) * 100.0
+        if bad_st.any():
+            d_bad = np.min(np.abs(a[:, None] - st[bad_st][None, :]), axis=1) - 0.5 * step
+            w = np.minimum(w, np.clip(d_bad / max(taper, step), 0.0, 1.0))
+        z_new[free] = P[free, 2] + w[free] * (z_ext - P[free, 2])
+    else:
+        w[:] = 0.0
+        own = 1.0
+    Q = P.copy()
+    Q[:, 2] = z_new
+    # trimming: through the fault by `overshoot` (tapered to the box middle where w < 1)
+    t = np.maximum(S * (cr - mid), h)
+    if free.any():
+        fa = a[free]
+        sd = _fault_side_distance(fd, Q[free], fa, c[free])
+        wf = w[free]
+        t[free] = wf * (own * sd + overshoot) + (1.0 - wf) * S * (cr[free] - mid)
+    used = np.unique(tri)
+    remap = -np.ones(len(P), dtype=int)
+    remap[used] = np.arange(len(used))
+    M = pv.PolyData(Q[used], np.c_[np.full(len(tri), 3), remap[tri]].ravel())
+    moved = np.abs(z_new - P[:, 2]) > 0.5
+    # keep the trim line off the vertices (no slivers): |t| below a fraction of the edge is pushed out
+    t = np.where(np.abs(t) < 0.2 * h, np.where(t < 0, -0.2 * h, 0.2 * h), t)
+    M.point_data["t"] = t[used]
+    M.point_data["ext"] = np.maximum(ext[used], moved[used].astype(float))
+    M.point_data["fixed"] = fixed[used].astype(float)
+    K = M.clip_scalar(scalars="t", value=0.0, invert=False)
+    K = K.extract_surface().triangulate().clean(tolerance=0.05 * h, absolute=True)
+    if K.n_cells == 0:
+        return None
+    K = K.connectivity(extraction_mode="all")
+    reg = np.asarray(K.point_data["RegionId"])
+    keep_r = np.unique(reg[np.asarray(K.point_data["fixed"]) > 0.99])
+    K = K.extract_points(np.isin(reg, keep_r), adjacent_cells=False).extract_surface().triangulate()
+    if K.n_cells == 0:
+        return None
+    kp = np.asarray(K.points, dtype=np.float64)
+    kf = _faces(K)
+    kext = np.asarray(K.point_data["ext"])
+    area = pv.PolyData(kp, np.c_[np.full(len(kf), 3), kf].ravel()).compute_cell_sizes(
+        length=False, volume=False).cell_data["Area"]
+    info["moved"] = float(np.sum(area[np.all(kext[kf] > 0.5, axis=1)])) / 1e6
+    return kp, kf, kext, info
 
 
 def cut_and_extend(hp: dict, faults: List[dict], boxes: List[Optional[dict]],
-                   overshoot: float = 100.0, max_dip: float = 30.0, fit_radius: float = 500.0) -> dict:
+                   overshoot: float = 100.0, max_dip: float = 30.0, fit_radius: float = 1500.0,
+                   taper: float = 500.0) -> dict:
     """
-    Remove what is inside the boxes and extend each block from the long walls through the fault
-    (+ overshoot), never out of the box. faults[k] from prepare_fault, boxes[k] its box (or None).
-    Returns dict(pieces=[{label, mesh}], removed, report=[...]). Meshes in world coordinates, with
-    point data 'ext' (1 = new).
+    For every fault with a box: split the horizon into its hanging-wall and footwall blocks, replace
+    what is inside the box by the straight continuation of each block (same vertices, new z), and
+    trim each block just past the fault. Outside the box nothing changes and the blocks stay
+    connected to the original geometry (no gap). faults[k] from prepare_fault, boxes[k] its box.
+    Returns dict(pieces=[{label, mesh}], removed, report=[...]); meshes in world coordinates with
+    point data 'ext' (1 = moved).
     """
     P, h, origin = hp["P"], hp["h"], hp["origin"]
     act = [k for k, b in enumerate(boxes) if b is not None and b["hi"] - b["lo"] > 1.0
@@ -389,133 +441,48 @@ def cut_and_extend(hp: dict, faults: List[dict], boxes: List[Optional[dict]],
     if not act:
         out["report"].append("no box")
         return out
-    Hp = pv.PolyData(P, hp["faces"])
-    g = np.full(len(P), np.inf)
+    F0 = _faces(hp["H"])
+    removed = np.zeros(len(P), dtype=bool)
     for k in act:
         a, c = along_across(P, faults[k])
-        Hp.point_data[f"a{k}"] = a
-        Hp.point_data[f"c{k}"] = c
-        g = np.minimum(g, box_field(a, c, P[:, 2], boxes[k])[0])
-    removed = g < 0
+        removed |= box_field(a, c - fault_c(faults[k], a, P[:, 2]), P[:, 2], boxes[k])[0] < 0
     if not removed.any():
         out["report"].append("not inside the box (left unchanged)")
         return out
-    Hp.point_data["g"] = g
-    K = Hp.clip_scalar(scalars="g", value=0.0, invert=False)
-    K = K.extract_surface().triangulate().clean(tolerance=0.05 * h, absolute=True)
-    if K.n_cells == 0:
-        out["report"].append("the box removes the whole horizon")
-        return out
-    KP = np.asarray(K.points, dtype=np.float64)
-    KF = _faces(K)
-    fields = {}
+    pieces = [("", P, F0, np.zeros(len(P)))]
+    lines = []
     for k in act:
-        fields[k] = box_field(np.asarray(K.point_data[f"a{k}"]), np.asarray(K.point_data[f"c{k}"]),
-                              KP[:, 2], boxes[k])
-    allg = np.array([fields[k][0] for k in act])
-    near = np.argmin(allg, axis=0)
-    Kg = allg[near, np.arange(len(KP))]
-    on_cut = np.abs(Kg) < 0.5 * h
-    on_wall = np.array([fields[act[j]][1][i] for i, j in enumerate(near)])
-    grow = on_cut & on_wall
-    # per point: extension direction (across the box, inwards), room to the far wall, box top/bottom
-    dmap = np.zeros((len(KP), 2))
-    room = np.zeros(len(KP))
-    zlo = np.zeros(len(KP))
-    zhi = np.zeros(len(KP))
-    for j, k in enumerate(act):
-        sel = near == j
-        if not sel.any():
-            continue
         fd, bx = faults[k], boxes[k]
-        _, ii = fd["tree"].query(KP[sel, :2])
-        side = fields[k][2][sel]
-        dmap[sel] = -side[:, None] * fd["nrm"][ii]
-        ck = np.asarray(K.point_data[f"c{k}"])[sel]
-        room[sel] = np.where(side > 0, ck - bx["lo"], bx["hi"] - ck)
-        zlo[sel], zhi[sel] = bx["z0"], bx["z1"]
-
-    # pieces: connected components, split by the box side of every fault whose box cuts them
-    lab = _components(len(KP), KF)
-    groups = []
-    for cc in np.unique(lab):
-        tm = lab == cc
-        if tm.sum() < 10:
-            continue
-        parts = [("", tm)]
-        for k in act:
-            gk, _, side = fields[k]
-            cutk = np.abs(gk) < 0.5 * h
-            hw_c = faults[k]["hw_c"]
-            new_parts = []
-            for name, m in parts:
-                vm = np.zeros(len(KP), dtype=bool)
-                vm[KF[m].ravel()] = True
-                if not (vm & cutk).any():
-                    new_parts.append((name, m))
+        new = []
+        for name, Pp, Fp, ep in pieces:
+            a, c = along_across(Pp, fd)
+            if not (box_field(a, c - fault_c(fd, a, Pp[:, 2]), Pp[:, 2], bx)[0] < 0).any():
+                new.append((name, Pp, Fp, ep))
+                continue
+            for S in (1.0, -1.0):
+                r = _block(Pp, Fp, ep, fd, bx, fd["mesh"], S, overshoot, max_dip, fit_radius, taper, h)
+                if r is None:
                     continue
-                tside = np.sign(np.sum(side[KF], axis=1))
-                tside[tside == 0] = 1.0
-                for S in (1.0, -1.0):
-                    mm = m & (tside == S)
-                    if mm.sum() >= 10:
-                        lb = "HW" if S == hw_c else "FW"
-                        new_parts.append(((name + "_" if name else "") + lb, mm))
-            parts = new_parts
-        groups.extend(parts)
-
-    groups.sort(key=lambda g_: -int(g_[1].sum()))  # biggest piece of each side gets the plain name
-    fms = [faults[k]["mesh"] for k in act]
-    seen: Dict[str, int] = {}
-    reach = []
-    for name, m in groups:
-        name = name or "part"
-        seen[name] = seen.get(name, 0) + 1
-        if seen[name] > 1:
-            name = f"{name}{seen[name]}"
-        tris = KF[m]
-        used = np.unique(tris)
-        remap = -np.ones(len(KP), dtype=int)
-        remap[used] = np.arange(len(used))
-        pts, tl = KP[used], remap[tris]
-        front = _front_edges(tl, grow[used])
-        if len(front):
-            ev = pts[front[:, 1]] - pts[front[:, 0]]
-            front = front[np.abs(ev[:, 2]) < 0.7 * np.linalg.norm(ev[:, :2], axis=1)]
-        pts2, tl2, is_new, ends = extend_front(
-            pts, tl, front, dmap[used], room[used], zlo[used], zhi[used],
-            lambda q, d: _fault_crossing(q, d, fms, overshoot), h, radius=fit_radius, max_dip=max_dip)
-        mesh = pv.PolyData(pts2 + origin, np.c_[np.full(len(tl2), 3), tl2].ravel())
-        mesh.point_data["ext"] = is_new.astype(float)
-        out["pieces"].append({"label": name, "mesh": mesh})
-        if len(ends):
-            best = None
-            for k in act:
-                s_end = np.asarray(pv.PolyData(ends).compute_implicit_distance(
-                    faults[k]["mesh"])["implicit_distance"])
-                if best is None or np.median(np.abs(s_end)) < np.median(np.abs(best)):
-                    best = s_end
-                    kk = k
-            # the block's own side of the fault = where its intact part is; ends should be beyond
-            sub = pts[::max(1, len(pts) // 500)]
-            own = np.sign(np.median(np.asarray(pv.PolyData(sub).compute_implicit_distance(
-                faults[kk]["mesh"])["implicit_distance"])))
-            crossed = -own * best
-            reach.append((name, float(np.mean(crossed > 0) * 100), float(np.median(crossed))))
-
-    rem_tris = _faces(hp["H"])[np.any(removed[_faces(hp["H"])], axis=1)]
+                lb = (name + "_" if name else "") + ("HW" if S == fd["hw_c"] else "FW")
+                new.append((lb, r[0], r[1], r[2]))
+                txt = f"   {lb}: {r[3]['moved']:.2f} km2 rebuilt"
+                if r[3]["short"] > 0:
+                    txt += (f"; does not reach the fault inside the box on {r[3]['short']:.0f}% of the "
+                            f"strike: kept as the original there (widen the box if the fault cuts it)")
+                else:
+                    txt += f"; reaches {overshoot:.0f} m past the fault everywhere"
+                lines.append(txt)
+        pieces = new
+    for name, Pp, Fp, ep in pieces:
+        mesh = pv.PolyData(Pp + origin, np.c_[np.full(len(Fp), 3), Fp].ravel())
+        mesh.point_data["ext"] = ep
+        out["pieces"].append({"label": name or "part", "mesh": mesh})
+    rem_tris = F0[np.any(removed[F0], axis=1)]
     out["removed"] = pv.PolyData(P + origin, np.c_[np.full(len(rem_tris), 3), rem_tris].ravel())
     rem_area = float(out["removed"].compute_cell_sizes(length=False, volume=False).cell_data["Area"].sum())
-    out["report"].append(f"removed {rem_area / 1e6:.2f} km2; pieces: "
+    out["report"].append(f"{rem_area / 1e6:.2f} km2 inside the box; pieces: "
                          + ", ".join(p["label"] for p in out["pieces"]))
-    for name, pct, med in reach:
-        if med >= 0:
-            out["report"].append(f"   {name}: extension reaches through the fault on {pct:.0f}% of the "
-                                 f"edge, median {med:.0f} m past it")
-        else:
-            out["report"].append(f"   {name}: extension reaches through the fault on {pct:.0f}% of the "
-                                 f"edge, median {-med:.0f} m SHORT (box too narrow, top/bottom too close, "
-                                 f"or fault outside the box)")
+    out["report"].extend(lines)
     return out
 
 
@@ -607,10 +574,12 @@ class FaultCutDialog(QDialog):
         self.fault_combo.currentIndexChanged.connect(self._load_box)
         f.addRow("Box of fault", self.fault_combo)
         self.s_fw = _SliderSpin(-3000, 5000, 500)
-        self.s_fw.setToolTip("Distance of the footwall-side wall from the fault trace")
+        self.s_fw.setToolTip("Horizontal distance of the footwall-side wall from the fault, at every depth "
+                             "(the wall is parallel to the fault dip)")
         f.addRow("Footwall wall", self.s_fw)
         self.s_hw = _SliderSpin(-3000, 5000, 500)
-        self.s_hw.setToolTip("Distance of the hanging-wall-side wall from the fault trace")
+        self.s_hw.setToolTip("Horizontal distance of the hanging-wall-side wall from the fault, at every "
+                             "depth (the wall is parallel to the fault dip)")
         f.addRow("Hanging-wall wall", self.s_hw)
         self.s_a0 = _SliderSpin(-5000, 60000, 0, step=50)
         self.s_a0.setToolTip("Start of the box along the fault (0 = first fault tip)")
@@ -629,7 +598,7 @@ class FaultCutDialog(QDialog):
         for sl in (self.s_fw, self.s_hw, self.s_a0, self.s_a1, self.s_z1, self.s_z0):
             sl.spin.valueChanged.connect(self._box_changed)
 
-        g2 = QGroupBox("Extension (planar, from the two long walls, stays inside the box)")
+        g2 = QGroupBox("Rebuild inside the box (each block continues straight to the fault)")
         f2 = QFormLayout(g2)
         self.s_over = _SliderSpin(0, 1000, 100)
         self.s_over.setToolTip("How far each block reaches past the fault")
@@ -639,14 +608,18 @@ class FaultCutDialog(QDialog):
         self.s_dip.setToolTip("The extension follows the dip of the horizon behind the wall, but never "
                               "steeper than this (0 = horizontal)")
         f2.addRow("Max extension dip", self.s_dip)
-        self.s_fit = _SliderSpin(100, 3000, 500, step=50)
+        self.s_fit = _SliderSpin(100, 5000, 1500, step=50)
         self.s_fit.setToolTip("How much intact horizon behind the wall is used to measure its dip: "
                               "larger = ignores local drag near the fault")
         f2.addRow("Dip measured over", self.s_fit)
+        self.s_taper = _SliderSpin(0, 3000, 500, step=50)
+        self.s_taper.setToolTip("Along strike, the change fades out over this distance at the two box "
+                                "ends, so the blocks join the original horizon there without a step")
+        f2.addRow("Blend at box ends", self.s_taper)
         lay.addWidget(g2)
-        for sl in (self.s_over, self.s_dip, self.s_fit):
+        for sl in (self.s_over, self.s_dip, self.s_fit, self.s_taper):
             sl.spin.valueChanged.connect(self._invalidate)
-        lay.addWidget(QLabel("Preview: orange = hanging wall, blue = footwall, green = extension."))
+        lay.addWidget(QLabel("Preview: orange = hanging wall, blue = footwall, green = rebuilt part."))
 
         hb = QHBoxLayout()
         self.preview_btn = QPushButton("Preview cut")
@@ -866,7 +839,7 @@ class FaultCutDialog(QDialog):
             name = self.coll.get_uid_name(u)
             try:
                 r = cut_and_extend(self._horizon(u), faults, boxes, ov, float(self.s_dip.value()),
-                                   float(self.s_fit.value()))
+                                   float(self.s_fit.value()), float(self.s_taper.value()))
             except Exception as ex:
                 out.append(f"{name}: FAILED ({ex})")
                 continue
@@ -881,6 +854,7 @@ class FaultCutDialog(QDialog):
                 m.point_data["cls"] = np.where(m.point_data["ext"] > 0.5, 2.0, side)
                 self._add(f"{OVERLAY_PREFIX}{u}_{k}", m, scalars="cls", cmap=lut, clim=(0, 2),
                           show_scalar_bar=False, interpolate_before_map=False)
+        out.extend(self._crossing_check(faults))
         self.report.setPlainText("\n".join(out))
         for ln in out:
             try:
@@ -889,6 +863,38 @@ class FaultCutDialog(QDialog):
                 pass
         self.apply_btn.setEnabled(bool(self.results))
         self.view.plotter.render()
+
+    def _crossing_check(self, faults):
+        """Report where two rebuilt blocks of the same side cross each other (bad for TetGen)."""
+        from .horizon_crossings import vertical_gap
+
+        out = []
+        if len(self.results) < 2 or not faults:
+            return out
+        origin, fd = self.origin, faults[0]
+        labels = sorted({p["label"] for r in self.results.values() for p in r["pieces"]})
+        for lb in labels:
+            ms = []
+            for u, r in self.results.items():
+                for p in r["pieces"]:
+                    if p["label"] == lb:
+                        ms.append((float(np.median(p["mesh"].points[:, 2])), self.coll.get_uid_name(u), p["mesh"]))
+            ms.sort(key=lambda x: -x[0])
+            for (_, nu, mu), (_, nl, ml) in zip(ms[:-1], ms[1:]):
+                gap = vertical_gap(ml, mu, origin)
+                bad = np.isfinite(gap) & (gap < 0)
+                if not bad.any():
+                    continue
+                a, _ = along_across(np.asarray(ml.points[bad]) - origin, fd)
+                a = np.sort(a - fd["a_start"])
+                br = np.r_[0, np.nonzero(np.diff(a) > 500.0)[0] + 1, len(a)]
+                where = ", ".join(f"{a[i]:.0f}-{a[j - 1]:.0f} m" for i, j in zip(br[:-1], br[1:]))
+                out.append(f"WARNING {lb}: {nl} crosses above {nu} at {bad.sum()} points "
+                           f"(down to {-gap[bad].min():.0f} m), along strike at {where}. "
+                           f"Raise 'Dip measured over' or lower 'Max extension dip' (local drag next to the wall), or move the box there.")
+        if not out:
+            out.append("No crossings between the rebuilt blocks.")
+        return [""] + out
 
     def apply(self):
         from ..entities_factory import TriSurf
