@@ -290,6 +290,20 @@ def _fault_side_distance(fd, points, a, c):
     return np.where(d_edge > 60.0, sd, prof)
 
 
+def vertical_gap(lower: pv.PolyData, upper: pv.PolyData, origin: np.ndarray) -> np.ndarray:
+    """For each vertex of `lower`: z of `upper` at the same x, y minus z of `lower` (NaN where they
+    do not overlap in map view). Negative = the two surfaces cross there."""
+    flat_lo = pv.PolyData(np.asarray(lower.points, dtype=np.float64) - origin, lower.faces)
+    flat_up = pv.PolyData(np.asarray(upper.points, dtype=np.float64) - origin, upper.faces)
+    flat_lo.points[:, 2] = 0.0
+    flat_up.points[:, 2] = 0.0
+    flat_up.point_data["_z"] = np.asarray(upper.points[:, 2], dtype=np.float64)
+    probed = flat_lo.sample(flat_up)
+    z = np.asarray(probed.point_data["_z"], dtype=np.float64).copy()
+    z[~np.asarray(probed.point_data["vtkValidPointMask"]).astype(bool)] = np.nan
+    return z - np.asarray(lower.points[:, 2], dtype=np.float64)
+
+
 def _fill_smooth(st, x, k=2, passes=3):
     """Fill NaN stations by interpolation, then smooth along strike."""
     ok = ~np.isnan(x)
@@ -866,8 +880,6 @@ class FaultCutDialog(QDialog):
 
     def _crossing_check(self, faults):
         """Report where two rebuilt blocks of the same side cross each other (bad for TetGen)."""
-        from .horizon_crossings import vertical_gap
-
         out = []
         if len(self.results) < 2 or not faults:
             return out
