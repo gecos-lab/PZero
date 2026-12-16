@@ -4081,6 +4081,16 @@ class View3D(ViewVTK):
         self.actionHorizonCrossings.triggered.connect(self.show_horizon_crossing_dialog)
         self.menuMeshTools.addAction(self.actionHorizonCrossings)
 
+        self.actionFaultCut = QAction("Cut horizons at faults (remove ramp)", self)
+        self.actionFaultCut.triggered.connect(self.show_fault_cut_dialog)
+        self.menuMeshTools.addAction(self.actionFaultCut)
+
+    def show_fault_cut_dialog(self):
+        """Open the tool that removes horizon ramps along faults and rebuilds clean cut-offs."""
+        from ..helpers.fault_cut import open_fault_cut_dialog
+
+        open_fault_cut_dialog(self)
+
     def show_horizon_crossing_dialog(self):
         """Open the horizon crossing inspector (gap colouring, crossing lines, explode)."""
         from ..helpers.horizon_crossings import open_horizon_crossing_dialog

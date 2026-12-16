@@ -845,6 +845,585 @@ def _extract_structured_point_stack(vtk_obj):
     return _extract_gridded_polyline_stack(vtk_obj)
 
 
+def _polyline_point_groups(vtk_obj, group_array_name):
+    """Split a polyline object into sticks: connected polyline pieces, additionally separated by a
+    point-data label (e.g. stick_id) when present. A label reused for two disconnected pieces gives
+    two sticks. Returns {key: point-id array}."""
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    n_points = vtk_obj.GetNumberOfPoints()
+    pdata = vtk_obj.GetPointData()
+    labels = None
+    if pdata is not None and group_array_name and pdata.HasArray(group_array_name):
+        labels = vtk_to_numpy(pdata.GetArray(group_array_name)).ravel()
+
+    parent = np.arange(n_points)
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    used = np.zeros(n_points, dtype=bool)
+    for cell_id in range(vtk_obj.GetNumberOfCells()):
+        cell = vtk_obj.GetCell(cell_id)
+        ids = [cell.GetPointId(k) for k in range(cell.GetNumberOfPoints())]
+        for a in ids:
+            used[a] = True
+        for a, b in zip(ids[:-1], ids[1:]):
+            if labels is not None and labels[a] != labels[b]:
+                continue
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+    groups = {}
+    for pid in np.nonzero(used)[0]:
+        groups.setdefault(int(find(pid)), []).append(pid)
+    return {k: np.asarray(v) for k, v in groups.items()}
+
+
+def _split_stick_points(points, factor=5.0):
+    """Split the points of one stick label into spatially separate pieces (single linkage with a
+    threshold of `factor` x the median nearest-neighbour distance). Some exports interleave two sticks
+    km apart under one id; a normal stick stays in one piece."""
+    import numpy as np
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial import cKDTree
+
+    pts = np.asarray(points, dtype=float)
+    if len(pts) < 4:
+        return [pts]
+    d, _ = cKDTree(pts).query(pts, k=2)
+    nn = d[:, 1]
+    med = float(np.median(nn[nn > 0])) if np.any(nn > 0) else 0.0
+    if med <= 0:
+        return [pts]
+    labels = fcluster(linkage(pts, method="single"), t=factor * med, criterion="distance")
+    return [pts[labels == lab] for lab in np.unique(labels)]
+
+
+def _order_fault_stick(points):
+    """Order the vertices of one (near-linear) fault stick along its main axis, shallowest end first."""
+    import numpy as np
+
+    pts = np.asarray(points, dtype=float)
+    centre = pts.mean(axis=0)
+    _, _, vt = np.linalg.svd(pts - centre, full_matrices=False)
+    axis = vt[0]
+    pts = pts[np.argsort((pts - centre) @ axis)]
+    # drop duplicated vertices
+    keep = np.ones(len(pts), dtype=bool)
+    keep[1:] = np.linalg.norm(np.diff(pts, axis=0), axis=1) > 1.0e-6
+    pts = pts[keep]
+    if pts[0, 2] < pts[-1, 2]:
+        pts = pts[::-1].copy()
+    return pts
+
+
+def _densify_polyline_keep_vertices(points, max_spacing):
+    """Insert points on segments longer than max_spacing; original vertices are kept exactly."""
+    import numpy as np
+
+    pts = np.asarray(points, dtype=float)
+    if max_spacing is None or max_spacing <= 0 or len(pts) < 2:
+        return pts
+    out = [pts[0]]
+    for a, b in zip(pts[:-1], pts[1:]):
+        n_sub = int(np.ceil(np.linalg.norm(b - a) / max_spacing))
+        for k in range(1, n_sub):
+            out.append(a + (b - a) * (k / n_sub))
+        out.append(b)
+    return np.asarray(out, dtype=float)
+
+
+def _order_sticks_along_strike(sticks):
+    """Return (sorted sticks, along-strike coordinate of each). Uses the main horizontal direction of
+    the stick centroids (the fault trace); a single best-fitting plane is unreliable for long curved
+    faults. Falls back to the 3D centroid axis for near-horizontal sticks."""
+    import numpy as np
+
+    centroids = np.array([s.mean(axis=0) for s in sticks])
+    c_xy = centroids[:, :2] - centroids[:, :2].mean(axis=0)
+    if np.ptp(c_xy, axis=0).max() > 1.0e-6:
+        _, _, vt = np.linalg.svd(c_xy, full_matrices=False)
+        key = c_xy @ vt[0]
+    else:
+        c3 = centroids - centroids.mean(axis=0)
+        _, _, vt = np.linalg.svd(c3, full_matrices=False)
+        key = c3 @ vt[0]
+    order = np.argsort(key, kind="stable")
+    return [sticks[i] for i in order], key[order]
+
+
+def _split_sticks_into_segments(sticks, gap_factor=10.0, min_sticks=2):
+    """Order sticks along strike and split them where the along-strike gap between consecutive sticks
+    exceeds gap_factor x the median gap (separate fault segments sharing one name)."""
+    import numpy as np
+
+    sticks = [np.asarray(s, dtype=float) for s in sticks if len(s) >= 2]
+    if len(sticks) < 2:
+        return [sticks] if sticks else []
+    sticks, key = _order_sticks_along_strike(sticks)
+    gaps = np.diff(key)
+    pos = gaps[gaps > 1.0e-6]
+    if pos.size == 0:
+        return [sticks]
+    med = float(np.median(pos))
+    segments, current = [], [sticks[0]]
+    for s, g in zip(sticks[1:], gaps):
+        if g > gap_factor * med:
+            segments.append(current)
+            current = []
+        current.append(s)
+    segments.append(current)
+    return [seg for seg in segments if len(seg) >= min_sticks]
+
+
+def _zip_sticks(a_ids, b_ids, z):
+    """Triangulate the ribbon between two sticks (vertex ids ordered shallow -> deep), merging the two
+    vertex sequences by depth so that each triangle joins points at similar elevation."""
+    tris = []
+    i = j = 0
+    na, nb = len(a_ids), len(b_ids)
+    while i < na - 1 or j < nb - 1:
+        if i == na - 1:
+            advance_a = False
+        elif j == nb - 1:
+            advance_a = True
+        else:
+            advance_a = z[a_ids[i + 1]] >= z[b_ids[j + 1]]
+        if advance_a:
+            tris.append((a_ids[i], b_ids[j], a_ids[i + 1]))
+            i += 1
+        else:
+            tris.append((a_ids[i], b_ids[j], b_ids[j + 1]))
+            j += 1
+    return tris
+
+
+def _fault_sticks_to_surface(sticks, spacing=0.0, min_separation=1.0):
+    """
+    Build a fault TriSurf directly from unordered fault sticks.
+
+    - sticks are ordered along strike (fault trace);
+    - sticks closer than min_separation x median stick spacing to the previous kept stick are skipped
+      (near-duplicate or crossing picks create folds);
+    - each stick keeps all its vertices and is densified to `spacing` (0 = median stick spacing,
+      giving near-equilateral triangles);
+    - consecutive sticks are stitched by depth (zipper), so sticks of different vertical extent join
+      cleanly. No 2D projection is involved: steep, vertical and overhanging faults are fine.
+    Returns (TriSurf or None, info dict).
+    """
+    import numpy as np
+
+    sticks = [np.asarray(s, dtype=float) for s in sticks if len(s) >= 2]
+    sticks = [s for s in sticks if np.linalg.norm(s[-1] - s[0]) > 1.0e-6]
+    if len(sticks) < 2:
+        return None, None
+    sticks, key = _order_sticks_along_strike(sticks)
+    gaps = np.diff(key)
+    med_gap = float(np.median(gaps[gaps > 1.0e-6])) if np.any(gaps > 1.0e-6) else 0.0
+
+    kept, kept_key, skipped = [sticks[0]], [key[0]], 0
+    for s, k in zip(sticks[1:], key[1:]):
+        if med_gap > 0 and (k - kept_key[-1]) < min_separation * med_gap:
+            # keep the longer of the two near-coincident sticks
+            if np.linalg.norm(s[-1] - s[0]) > np.linalg.norm(kept[-1][-1] - kept[-1][0]):
+                kept[-1], kept_key[-1] = s, k
+            skipped += 1
+            continue
+        kept.append(s)
+        kept_key.append(k)
+    if len(kept) < 2:
+        return None, None
+
+    if spacing is None or spacing <= 0:
+        spacing = med_gap
+    rows = [_densify_polyline_keep_vertices(s, spacing) for s in kept]
+
+    points = np.vstack(rows)
+    ids, start = [], 0
+    for r in rows:
+        ids.append(np.arange(start, start + len(r)))
+        start += len(r)
+    tris = []
+    for a, b in zip(ids[:-1], ids[1:]):
+        tris.extend(_zip_sticks(a, b, points[:, 2]))
+    tris = np.asarray(tris, dtype=np.int64)
+    # drop degenerate triangles
+    p0, p1, p2 = points[tris[:, 0]], points[tris[:, 1]], points[tris[:, 2]]
+    area2 = np.linalg.norm(np.cross(p1 - p0, p2 - p0), axis=1)
+    tris = tris[area2 > 1.0e-9]
+    if len(tris) == 0:
+        return None, None
+
+    surface = TriSurf()
+    surface.points = points
+    for t in tris:
+        surface.append_cell(t)
+    surface.Modified()
+    surface.vtk_set_normals()
+    lengths = [float(np.linalg.norm(np.diff(s, axis=0), axis=1).sum()) for s in kept]
+    return surface, {
+        "kind": "fault_sticks",
+        "stick_count": len(sticks),
+        "kept_sticks": len(kept),
+        "skipped_sticks": skipped,
+        "median_stick_spacing": med_gap,
+        "median_stick_length": float(np.median(lengths)),
+        "vertex_spacing": float(spacing),
+        "n_points": int(points.shape[0]),
+        "n_triangles": int(len(tris)),
+    }
+
+
+def _smooth_open_curve(xy, sigma):
+    """Gaussian-smooth an ordered 2D point sequence (end points kept in place by 'nearest' padding)."""
+    from scipy.ndimage import gaussian_filter1d
+
+    if sigma <= 0 or len(xy) < 3:
+        return xy
+    return gaussian_filter1d(xy, sigma=sigma, axis=0, mode="nearest")
+
+
+def _resample_open_curve(xy, step):
+    """Resample an ordered 2D polyline at a uniform arc-length step. Returns (points, arclength)."""
+    import numpy as np
+
+    seg = np.linalg.norm(np.diff(xy, axis=0), axis=1)
+    keep = np.r_[True, seg > 1.0e-9]
+    xy = xy[keep]
+    s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
+    if s[-1] <= 0:
+        return xy[:1], np.zeros(1)
+    n = max(2, int(np.ceil(s[-1] / step)) + 1)
+    t = np.linspace(0.0, s[-1], n)
+    return np.c_[np.interp(t, s, xy[:, 0]), np.interp(t, s, xy[:, 1])], t
+
+
+def _fault_trace_frame(sticks, step, trace_smoothing, margin):
+    """
+    Smoothed horizontal fault trace at the median stick elevation, densely sampled and extended at both
+    ends by `margin`. Returns dict(xy, s, normal) where normal is the horizontal unit normal.
+    """
+    import numpy as np
+
+    z_ref = float(np.median(np.concatenate([s[:, 2] for s in sticks])))
+    ref = []
+    for s in sticks:
+        if np.ptp(s[:, 2]) > 1.0e-6:
+            # stick position at z_ref (linear fit, extrapolated if needed)
+            cx = np.polyfit(s[:, 2], s[:, 0], 1)
+            cy = np.polyfit(s[:, 2], s[:, 1], 1)
+            ref.append([np.polyval(cx, z_ref), np.polyval(cy, z_ref)])
+        else:
+            ref.append(s[:, :2].mean(axis=0))
+    ref = np.asarray(ref, dtype=float)
+    # first smoothing over stick index removes zig-zag between consecutive picks
+    ref = _smooth_open_curve(ref, sigma=min(trace_smoothing, max(1.0, len(ref) / 6.0)))
+    xy, s = _resample_open_curve(ref, step)
+    if len(xy) >= 3:
+        xy = _smooth_open_curve(xy, sigma=trace_smoothing * 2.0)
+        xy, s = _resample_open_curve(xy, step)
+    if len(xy) < 2:
+        # all sticks at one position: use the horizontal direction perpendicular to the mean stick
+        d = sticks[0][-1, :2] - sticks[0][0, :2]
+        d = np.array([-d[1], d[0]]) if np.linalg.norm(d) > 1.0e-9 else np.array([1.0, 0.0])
+        d /= np.linalg.norm(d)
+        xy = np.vstack([ref.mean(axis=0) - d * step, ref.mean(axis=0) + d * step])
+    # extend both ends straight
+    t0 = xy[1] - xy[0]
+    t1 = xy[-1] - xy[-2]
+    t0 /= np.linalg.norm(t0)
+    t1 /= np.linalg.norm(t1)
+    n_ext = max(1, int(np.ceil(margin / step)))
+    head = xy[0] - t0[None, :] * (np.arange(n_ext, 0, -1)[:, None] * step)
+    tail = xy[-1] + t1[None, :] * (np.arange(1, n_ext + 1)[:, None] * step)
+    xy = np.vstack([head, xy, tail])
+    s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
+    tang = np.gradient(xy, axis=0)
+    tang /= np.linalg.norm(tang, axis=1)[:, None]
+    normal = np.c_[-tang[:, 1], tang[:, 0]]
+    return {"xy": xy, "s": s, "normal": normal, "z_ref": z_ref}
+
+
+def _fault_sticks_fit_surface(
+    sticks,
+    spacing=0.0,
+    smoothing=1.0,
+    extend_lateral=0.0,
+    extend_vertical=0.0,
+    trace_smoothing=3.0,
+):
+    """
+    Build a smooth, regularly triangulated fault surface fitted to fault sticks.
+
+    The fault is described in a curvilinear frame attached to a smoothed fault trace:
+    u = distance along the trace, z = elevation, w = horizontal offset normal to the trace.
+    w = f(u, z) is fitted with a smoothing thin-plate spline through all stick points, so gaps between
+    sticks are filled and the result cannot fold (single-valued in the frame: valid for steep, vertical
+    and overhanging faults). The surface is then meshed on a regular (u, z) grid between the top and
+    bottom envelopes of the sticks (optionally extended), mapped back to x, y, z and triangulated.
+
+    spacing: target triangle edge length (0 = median stick spacing / 2, min 1/200 of fault length).
+    smoothing: 0 = pass exactly through every stick point; larger = smoother fault (filters pick noise).
+    extend_lateral / extend_vertical: extrapolate the fault beyond the sticks (useful so the fault fully
+    cuts the horizons before meshing).
+    Returns (TriSurf or None, info dict).
+    """
+    import numpy as np
+    from scipy.interpolate import RBFInterpolator
+    from scipy.spatial import cKDTree
+
+    sticks = [np.asarray(s, dtype=float) for s in sticks if len(s) >= 2]
+    sticks = [s for s in sticks if np.linalg.norm(s[-1] - s[0]) > 1.0e-6]
+    if len(sticks) < 2:
+        return None, None
+    sticks, key = _order_sticks_along_strike(sticks)
+    gaps = np.diff(key)
+    pos = gaps[gaps > 1.0e-6]
+    med_gap = float(np.median(pos)) if pos.size else 0.0
+    length = float(key[-1] - key[0])
+    heights = np.array([np.ptp(s[:, 2]) for s in sticks])
+
+    if spacing is None or spacing <= 0:
+        spacing = 0.5 * med_gap if med_gap > 0 else max(length, heights.max()) / 50.0
+        spacing = max(spacing, max(length, float(heights.max())) / 200.0)
+    spacing = float(spacing)
+
+    margin = max(extend_lateral, 0.0) + 0.25 * max(length, spacing * 10)
+    all_xy = np.vstack(sticks)[:, :2]
+
+    def make_frame(sigma):
+        fr = _fault_trace_frame(sticks, spacing / 4.0, sigma, margin)
+        tr = cKDTree(fr["xy"])
+        _, idx = tr.query(all_xy)
+        w_all = np.einsum("ij,ij->i", all_xy - fr["xy"][idx], fr["normal"][idx])
+        # radius of curvature along the trace (tangent turning rate, measured over ~one triangle)
+        ang = np.unwrap(np.arctan2(fr["normal"][:, 0], -fr["normal"][:, 1]))
+        k = max(1, int(round(spacing / (spacing / 4.0))))
+        dtheta = np.abs(ang[k:] - ang[:-k]) / (fr["s"][k:] - fr["s"][:-k] + 1.0e-12)
+        r_min = 1.0 / max(float(dtheta.max()) if dtheta.size else 0.0, 1.0e-12)
+        return fr, tr, float(np.abs(w_all).max() + max(extend_vertical, 0.0)), r_min
+
+    # The (u, w) frame is only one-to-one where the trace's radius of curvature exceeds the offsets;
+    # otherwise normal lines cross and the surface would overlap itself. Smooth the trace more until safe.
+    sigma = float(trace_smoothing)
+    for _ in range(8):
+        frame, tree, w_max, r_min = make_frame(sigma)
+        if r_min > 1.5 * w_max:
+            break
+        sigma *= 2.0
+    txy, ts, tn = frame["xy"], frame["s"], frame["normal"]
+
+    def to_frame(p):
+        _, idx = tree.query(p[:, :2])
+        u = ts[idx]
+        w = np.einsum("ij,ij->i", p[:, :2] - txy[idx], tn[idx])
+        return u, w
+
+    def fit(points_u, points_z, points_w, smooth):
+        L_ = max(med_gap, spacing, 1.0) * 5.0
+        X_ = np.c_[points_u, points_z] / L_
+        Xc_ = X_.mean(axis=0)
+        wc_ = float(points_w.mean())
+        kw = dict(kernel="thin_plate_spline", smoothing=float(max(smooth, 0.0)), degree=1)
+        if len(X_) > 4000:
+            kw["neighbors"] = 300
+        _, uq = np.unique(np.round(X_, 9), axis=0, return_index=True)  # RBF needs distinct sites
+        uq = np.sort(uq)
+        r = RBFInterpolator(X_[uq] - Xc_, points_w[uq] - wc_, **kw)
+        return lambda uu, zz: r(np.c_[uu, zz] / L_ - Xc_) + wc_
+
+    # Reject branch / outlier sticks: sticks whose median offset from a very smooth trial fit is far
+    # larger than typical (e.g. a splay picked under the same fault name).
+    stick_uw = [to_frame(s_) for s_ in sticks]
+    rejected = 0
+    if len(sticks) >= 6:
+        pu = np.concatenate([q[0] for q in stick_uw])
+        pw = np.concatenate([q[1] for q in stick_uw])
+        pz = np.concatenate([s_[:, 2] for s_ in sticks])
+        trial = fit(pu, pz, pw, max(10.0 * smoothing, 10.0))
+        res = np.array([np.median(np.abs(trial(q[0], s_[:, 2]) - q[1])) for q, s_ in zip(stick_uw, sticks)])
+        mad = float(np.median(res))
+        bad = res > max(6.0 * mad, 3.0 * spacing)
+        if bad.any() and (~bad).sum() >= 2:
+            rejected = int(bad.sum())
+            sticks = [s_ for s_, b_ in zip(sticks, bad) if not b_]
+            stick_uw = [q for q, b_ in zip(stick_uw, bad) if not b_]
+
+    pts = np.vstack(sticks)
+    u = np.concatenate([q[0] for q in stick_uw])
+    w = np.concatenate([q[1] for q in stick_uw])
+
+    # Outer envelopes. A short stick between tall sticks must not notch the surface, so the top edge is
+    # a smoothed rolling maximum of nearby stick tops (bottom: rolling minimum), and it still passes
+    # through or above every stick top (below every stick bottom).
+    tu, tz, bu, bz = [], [], [], []
+    for (su, _), s_ in zip(stick_uw, sticks):
+        it, ib = int(np.argmax(s_[:, 2])), int(np.argmin(s_[:, 2]))
+        tu.append(su[it]); tz.append(s_[it, 2]); bu.append(su[ib]); bz.append(s_[ib, 2])
+    tu, tz, bu, bz = map(np.asarray, (tu, tz, bu, bz))
+    ot, ob = np.argsort(tu), np.argsort(bu)
+    tu, tz, bu, bz = tu[ot], tz[ot], bu[ob], bz[ob]
+    st_u = np.sort(np.r_[tu, bu])
+    win = 2.5 * max(med_gap, spacing)
+    env_u = np.linspace(min(tu[0], bu[0]), max(tu[-1], bu[-1]),
+                        max(2, int(np.ceil((max(tu[-1], bu[-1]) - min(tu[0], bu[0])) / spacing)) + 1))
+
+    def rolling(uq, uz, vals, op):
+        out = np.empty(len(uq))
+        for k, uu in enumerate(uq):
+            m = np.abs(uz - uu) <= win
+            out[k] = op(vals[m]) if m.any() else np.interp(uu, uz, vals)
+        return out
+
+    sig = max(1.0, win / spacing)
+    env_top = np.maximum(_smooth_open_curve(rolling(env_u, tu, tz, np.max)[:, None], sig)[:, 0],
+                         np.interp(env_u, tu, tz))
+    env_bot = np.minimum(_smooth_open_curve(rolling(env_u, bu, bz, np.min)[:, None], sig)[:, 0],
+                         np.interp(env_u, bu, bz))
+
+    # final fit of w = f(u, z)
+    f_w = fit(u, pts[:, 2], w, smoothing)
+
+    # Domain in (u, z): between the stick top and bottom envelopes, from the first to the last stick
+    # (plus optional extension). Vertical lattice step is shortened by the mean dip so triangles are
+    # near-equilateral in 3D, not only in the (u, z) plane.
+    slope = float(np.polyfit(pts[:, 2], w, 1)[0]) if np.ptp(pts[:, 2]) > 0 else 0.0
+    dz = spacing / np.sqrt(1.0 + slope * slope)
+    ext_l = max(extend_lateral, 0.0)
+    ext_v = max(extend_vertical, 0.0)
+    u0 = min(st_u[0], float(u.min())) - ext_l
+    u1 = max(st_u[-1], float(u.max())) + ext_l
+
+    def top_f(uu):
+        return np.interp(uu, env_u, env_top) + ext_v
+
+    def bot_f(uu):
+        return np.minimum(np.interp(uu, env_u, env_bot), np.interp(uu, env_u, env_top) - 1.0e-3) - ext_v
+
+    # boundary: top and bottom curves (with every stick end as a vertex) and the two end edges
+    ub = np.linspace(u0, u1, max(2, int(np.ceil((u1 - u0) / spacing)) + 1))  # evenly spaced: no slivers
+    top_pts = np.c_[ub, top_f(ub)]
+    bot_pts = np.c_[ub, bot_f(ub)]
+
+    def edge(uu):
+        zt, zb = top_f(uu), bot_f(uu)
+        n = max(2, int(np.ceil((zt - zb) / dz)) + 1)
+        return np.c_[np.full(n, uu), np.linspace(zt, zb, n)][1:-1]
+
+    # interior: equilateral lattice (rows offset by half a step), kept away from the boundary
+    zmin, zmax = float(bot_f(ub).min()), float(top_f(ub).max())
+    rows = np.arange(zmax - dz, zmin, -dz * np.sqrt(3.0) / 2.0)
+    lat = []
+    for r_i, zr in enumerate(rows):
+        off = 0.5 * spacing if r_i % 2 else 0.0
+        uu = np.arange(u0 + off + 0.5 * spacing, u1 - 0.25 * spacing, spacing)
+        keep = (zr < top_f(uu) - 0.4 * dz) & (zr > bot_f(uu) + 0.4 * dz)
+        lat.append(np.c_[uu[keep], np.full(keep.sum(), zr)])
+    P2 = np.vstack([top_pts, bot_pts, edge(u0), edge(u1)] + lat)
+    P2 = P2[np.unique(np.round(P2 / (spacing * 1e-3)), axis=0, return_index=True)[1]]
+
+    # 2D Delaunay in the (u, z) parameter plane (NOT in map view), clipped to the domain
+    from scipy.spatial import Delaunay
+
+    scale = np.array([1.0, spacing / dz])  # isotropic in 3D
+    tri = Delaunay(P2 * scale).simplices
+    cen = P2[tri].mean(axis=1)
+    inside = (cen[:, 1] <= top_f(cen[:, 0]) + 1e-6) & (cen[:, 1] >= bot_f(cen[:, 0]) - 1e-6)
+    tri = tri[inside]
+
+    W2 = f_w(P2[:, 0], P2[:, 1])
+    bx = np.interp(P2[:, 0], ts, txy[:, 0])
+    by = np.interp(P2[:, 0], ts, txy[:, 1])
+    nx = np.interp(P2[:, 0], ts, tn[:, 0])
+    ny = np.interp(P2[:, 0], ts, tn[:, 1])
+    nn = np.hypot(nx, ny)
+    xyz = np.c_[bx + W2 * nx / nn, by + W2 * ny / nn, P2[:, 1]]
+
+    # drop unused vertices and degenerate triangles
+    a_, b_, c_ = xyz[tri[:, 0]], xyz[tri[:, 1]], xyz[tri[:, 2]]
+    tri = tri[np.linalg.norm(np.cross(b_ - a_, c_ - a_), axis=1) > 1.0e-9]
+    used = np.unique(tri)
+    remap = -np.ones(len(xyz), dtype=np.int64)
+    remap[used] = np.arange(len(used))
+    xyz, tri = xyz[used], remap[tri]
+    if len(tri) == 0:
+        return None, None
+    surface = TriSurf()
+    surface.points = xyz
+    for t in tri:
+        surface.append_cell(t)
+    surface.Modified()
+    surface.vtk_set_normals()
+    nu, nz = len(ub), len(rows)
+    # misfit of the input picks (horizontal offset in the frame, ~ distance for steep faults)
+    misfit = np.abs(f_w(u, pts[:, 2]) - w)
+    return surface, {
+        "kind": "fault_sticks_fit",
+        "stick_count": len(sticks),
+        "rejected_sticks": rejected,
+        "trace_smoothing": sigma,
+        "median_stick_spacing": med_gap,
+        "spacing": spacing,
+        "grid": (int(nu), int(nz)),
+        "n_points": int(len(xyz)),
+        "n_triangles": int(len(tri)),
+        "misfit_median": float(np.median(misfit)),
+        "misfit_p90": float(np.percentile(misfit, 90)),
+        "misfit_max": float(misfit.max()),
+    }
+
+
+def _extract_fault_sticks(vtk_obj, fault_array="fault_id", stick_array="stick_id"):
+    """
+    Detect fault sticks in a polyline object (Petrel-style sticks imported with stick_id / fault_id
+    point data, or any set of separate polylines). Returns a list of (fault_label, [stick arrays]),
+    one entry per fault, or [] when the input does not look like sticks.
+    """
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    if vtk_obj is None or vtk_obj.GetNumberOfCells() < 2 or vtk_obj.GetNumberOfPoints() < 4:
+        return []
+    for cell_id in range(min(vtk_obj.GetNumberOfCells(), 50)):
+        if vtk_obj.GetCell(cell_id).GetCellDimension() != 1:
+            return []
+
+    pts = vtk_to_numpy(vtk_obj.GetPoints().GetData()).astype(float)
+    pdata = vtk_obj.GetPointData()
+    fault_labels = (
+        vtk_to_numpy(pdata.GetArray(fault_array)).ravel()
+        if pdata is not None and pdata.HasArray(fault_array)
+        else None
+    )
+    per_fault = {}
+    for _, pids in _polyline_point_groups(vtk_obj, stick_array).items():
+        if len(pids) < 2:
+            continue
+        if fault_labels is None:
+            subsets = [(None, pids)]
+        else:
+            subsets = [
+                (f.item() if hasattr(f, "item") else f, pids[fault_labels[pids] == f])
+                for f in np.unique(fault_labels[pids])
+            ]
+        for f, sub in subsets:
+            if len(sub) < 2:
+                continue
+            for piece in _split_stick_points(pts[sub]):
+                if len(piece) >= 2:
+                    per_fault.setdefault(f, []).append(_order_fault_stick(piece))
+    out = []
+    for f in sorted(per_fault, key=lambda v: (v is None, v)):
+        if len(per_fault[f]) >= 2:
+            out.append((f, per_fault[f]))
+    return out
+
+
 def _prepare_structured_curve_sampling(points):
     """Remove duplicate vertices and build cumulative arclength coordinates."""
     import numpy as np
@@ -1179,11 +1758,13 @@ def regularized_grid_surface_interpolation(self):
         self.print_terminal("No input data selected.")
         return
     input_uids = deepcopy(self.selected_uids)
-    if len(input_uids) != 1:
-        self.print_terminal(
-            " -- Select one regularized multipart interpretation or its gridded companion -- "
-        )
-        return
+
+    # Fault sticks: one or more polyline entities, each made of separate sticks. One surface per
+    # fault (fault_id point data) is built directly from the sticks, without 2D Delaunay.
+    if len(input_uids) > 1 or _extract_structured_point_stack(
+        self.geol_coll.get_uid_vtk_obj(input_uids[0])
+    )[0] is None:
+        return _fault_sticks_surface_interpolation(self, input_uids)
 
     input_vtk_obj = self.geol_coll.get_uid_vtk_obj(input_uids[0])
     if not all(
@@ -1274,6 +1855,129 @@ def regularized_grid_surface_interpolation(self):
         self.geol_coll.add_entity_from_dict(surf_dict)
     else:
         self.print_terminal(" -- empty object -- ")
+
+
+def _fault_sticks_surface_interpolation(self, input_uids):
+    """Build fault TriSurfs directly from fault sticks (called by regularized_grid_surface_interpolation).
+
+    Each selected polyline entity is split into sticks (stick_id point data, or connected polylines)
+    and into faults (fault_id point data, if present). For every fault the sticks are ordered along
+    the fault trace and consecutive sticks are stitched by depth. All stick vertices are honoured.
+    This works for steep, vertical and overhanging faults, unlike 2D Delaunay.
+    """
+    jobs = []
+    for uid in input_uids:
+        vtk_obj = self.geol_coll.get_uid_vtk_obj(uid)
+        if vtk_obj is None or not hasattr(vtk_obj, "GetCell"):
+            continue
+        for fault_label, sticks in _extract_fault_sticks(vtk_obj):
+            segments = _split_sticks_into_segments(sticks)
+            for seg_idx, seg in enumerate(segments):
+                part = seg_idx + 1 if len(segments) > 1 else None
+                jobs.append((uid, fault_label, part, seg))
+    if not jobs:
+        self.print_terminal(
+            " -- Input is not a recognized regularized interpretation grid or a set of fault sticks. "
+            "Select a regularized multipart interpretation, its gridded companion, or polyline "
+            "entities made of separate fault sticks (at least 2 sticks per fault). -- "
+        )
+        return
+
+    roles = list(self.geol_coll.valid_roles)
+    default_role = "fault" if "fault" in roles else self.geol_coll.get_uid_role(input_uids[0])
+    methods = [
+        "Fitted smooth surface (recommended)",
+        "Stitch sticks (honour every pick, no smoothing)",
+    ]
+    input_dict = {
+        "name_suffix": ["Name suffix (added to each input name): ", "_surface"],
+        "role": ["Role: ", roles, default_role],
+        "scenario": ["Scenario: ", self.geol_coll.get_uid_scenario(input_uids[0])],
+        "method": ["Method: ", methods, methods[0]],
+        "spacing": ["Triangle size (0 = auto from stick spacing):", 0],
+        "smoothing": ["Fitted: smoothing (0 = through every pick, 1 = default, 10 = very smooth):", 1.0],
+        "extend_lateral": ["Fitted: extend beyond end sticks (m):", 0],
+        "extend_vertical": ["Fitted: extend above/below sticks (m):", 0],
+        "min_separation": ["Stitch: skip sticks closer than (x median spacing):", 1.0],
+    }
+    opts = multiple_input_dialog(
+        title=f"Fault surface from sticks ({len(jobs)} fault(s) detected)",
+        input_dict=input_dict,
+    )
+    if opts is None:
+        return
+    use_fit = str(opts.get("method", methods[0])) == methods[0]
+    try:
+        spacing = max(0.0, float(opts.get("spacing", 0)))
+        smoothing = max(0.0, float(opts.get("smoothing", 1.0)))
+        extend_lateral = max(0.0, float(opts.get("extend_lateral", 0)))
+        extend_vertical = max(0.0, float(opts.get("extend_vertical", 0)))
+        min_separation = max(0.0, float(opts.get("min_separation", 1.0)))
+    except Exception:
+        self.print_terminal(" -- Invalid numeric value -- ")
+        return
+
+    from .helpers.seismic_relink import inherit_surface_seismic_parent
+
+    faults_per_uid = {}
+    for uid, fault_label, *_ in jobs:
+        faults_per_uid.setdefault(uid, set()).add(fault_label)
+
+    n_ok = 0
+    for uid, fault_label, part, sticks in jobs:
+        try:
+            if use_fit:
+                surface, info = _fault_sticks_fit_surface(
+                    sticks,
+                    spacing=spacing,
+                    smoothing=smoothing,
+                    extend_lateral=extend_lateral,
+                    extend_vertical=extend_vertical,
+                )
+            else:
+                surface, info = _fault_sticks_to_surface(
+                    sticks, spacing=spacing, min_separation=min_separation
+                )
+        except Exception as exc:
+            self.print_terminal(f" -- Fault {fault_label}: surface construction failed: {exc} -- ")
+            continue
+        if surface is None:
+            self.print_terminal(f" -- Fault {fault_label}: could not build surface -- ")
+            continue
+        name = self.geol_coll.get_uid_name(uid)
+        if len(faults_per_uid[uid]) > 1 and fault_label is not None:
+            name = f"{name}_f{fault_label}"
+        if part is not None:
+            name = f"{name}_part{part}"
+        surf_dict = deepcopy(self.geol_coll.entity_dict)
+        surf_dict["name"] = name + str(opts.get("name_suffix", ""))
+        surf_dict["role"] = opts.get("role", default_role)
+        surf_dict["feature"] = self.geol_coll.get_uid_feature(uid)
+        surf_dict["scenario"] = opts.get("scenario", "undef")
+        surf_dict["topology"] = "TriSurf"
+        surf_dict["vtk_obj"] = TriSurf()
+        surf_dict["vtk_obj"].ShallowCopy(surface)
+        inherit_surface_seismic_parent(self.geol_coll, [uid], surf_dict)
+        surf_dict["vtk_obj"].Modified()
+        if surf_dict["vtk_obj"].points_number > 0:
+            self.geol_coll.add_entity_from_dict(surf_dict)
+            n_ok += 1
+            if use_fit:
+                self.print_terminal(
+                    f"Fault sticks -> fitted surface '{surf_dict['name']}': {info['stick_count']} sticks, "
+                    f"{info['n_triangles']} triangles, triangle size {info['spacing']:.0f}, "
+                    f"pick misfit median {info['misfit_median']:.1f} / p90 {info['misfit_p90']:.1f} / "
+                    f"max {info['misfit_max']:.1f}."
+                    + (f" {info['rejected_sticks']} outlier/branch stick(s) ignored."
+                       if info.get("rejected_sticks") else "")
+                )
+            else:
+                self.print_terminal(
+                    f"Fault sticks -> surface '{surf_dict['name']}': {info['kept_sticks']}/{info['stick_count']} "
+                    f"sticks used ({info['skipped_sticks']} near-duplicates skipped), "
+                    f"{info['n_triangles']} triangles, vertex spacing {info['vertex_spacing']:.0f}."
+                )
+    self.print_terminal(f"Built {n_ok} fault surface(s) from sticks.")
 
 
 @freeze_gui_onoff
