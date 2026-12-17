@@ -14,6 +14,7 @@ from segyio import (
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from pzero.entities_factory import Seismics
+from pzero.helpers.import_crs import check_import_crs
 from pzero.imports.segy_reader import read_grid, set_seismic_metadata
 
 
@@ -22,7 +23,11 @@ def segy2vtk(self, in_file_name):
     from pzero.helpers.segy_import_dialog import SegyImportDialog, _run_segy_task
 
     dialog = SegyImportDialog(in_file_name, parent=self)
-    if dialog.exec() != QDialog.Accepted:
+    crs_guard = None
+    if dialog.exec() == QDialog.Accepted:
+        options = dialog.import_options
+        crs_guard = check_import_crs(self, in_file_name, file_crs=options.target_crs or options.file_crs)
+    if not crs_guard:
         dialog.survey = None
         dialog.deleteLater()
         return None
@@ -46,16 +51,17 @@ def segy2vtk(self, in_file_name):
             )
             return entity["uid"]
 
-        return _run_segy_task(
-            self,
-            "Loading SEG-Y volume...",
-            read_segy_file,
-            in_file_name,
-            dialog.import_options,
-            survey=dialog.survey,
-            report_progress=True,
-            finalize=add_volume,
-        )
+        with crs_guard:
+            return _run_segy_task(
+                self,
+                "Loading SEG-Y volume...",
+                read_segy_file,
+                in_file_name,
+                dialog.import_options,
+                survey=dialog.survey,
+                report_progress=True,
+                finalize=add_volume,
+            )
     except Exception as error:
         self.print_terminal(f"SEG-Y import failed: {error}")
         QMessageBox.warning(self, "SEG-Y import failed", str(error))

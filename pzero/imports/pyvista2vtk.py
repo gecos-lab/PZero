@@ -8,6 +8,7 @@ from copy import deepcopy
 import os
 from vtk import vtkXMLImageDataReader
 from pzero.helpers.helper_dialogs import input_combo_dialog
+from pzero.helpers.import_crs import check_import_crs
 
 from pzero.entities_factory import (
     VertexSet,
@@ -113,7 +114,10 @@ def pyvista2vtk(self):
     in_file_name = QFileDialog.getOpenFileName(
         self, "Import entities from PyVista-supported file"
     )[0]
-    if in_file_name:
+    crs_guard = check_import_crs(self, in_file_name)
+    if not crs_guard:
+        return
+    with crs_guard:
         self.print_terminal(f"in_file_name: {in_file_name}")
         # Initialize
         cell_type = -1

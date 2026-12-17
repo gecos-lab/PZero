@@ -690,7 +690,7 @@
   </action>
   <action name="actionListCRS">
    <property name="text">
-    <string>List CRS</string>
+    <string>Show Project CRS</string>
    </property>
   </action>
  </widget>

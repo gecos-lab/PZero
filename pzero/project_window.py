@@ -168,7 +168,8 @@ from .three_d_surfaces import (
 )
 
 from pzero.views.dock_window import DockWindow
-from .processing.CRS import EPSG_dict, CRS_list, CRS_transform_selected, CRS_transform_project
+from .processing.CRS import CRS_show_project, CRS_transform_selected, CRS_transform_project
+from .helpers.import_crs import NO_CRS, _crs_authid, ask_crs, check_import_crs, describe_crs
 
 # import json
 from json import dump as json_dump
@@ -416,7 +417,7 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         self.actionTransformSelectedCRS.triggered.connect(
             lambda: CRS_transform_project(self)
         )
-        self.actionListCRS.triggered.connect(lambda: CRS_list(self))
+        self.actionListCRS.triggered.connect(lambda: CRS_show_project(self))
 
         """Help actions -> slots"""
         self.actionHelp.triggered.connect(self.open_help_url)
@@ -2850,15 +2851,14 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
             )
             if confirm_new == QMessageBox.No:
                 return
-        epsg = input_combo_dialog(
-            parent=self, title="Project CRS", label="Choose project CRS EPSG:",
-            choice_list=list(EPSG_dict),
+        project_crs = ask_crs(
+            parent=self, title="Project CRS",
+            message="Project CRS (leave empty to set it later from File > CRS).",
         )
-        if epsg is None:
-            return
         # Create empty containers.
         self.create_empty()
-        self.project_crs_epsg = epsg.strip() or "no_epsg"
+        self.project_crs_epsg = project_crs or NO_CRS
+        self.print_terminal(f"Project CRS: {describe_crs(self.project_crs_epsg)}")
         # """Save a new empty project to file"""
         # self.save_project()
 
@@ -2912,13 +2912,14 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         if selected is None:
             return
         rev_name = revisions[labels.index(selected)]
-        if not crs_epsg or crs_epsg.lower() in {"no_epsg", "test_epsg"}:
-            crs_epsg = input_combo_dialog(
-                parent=self, title="Project CRS", label="Choose project CRS EPSG:",
-                choice_list=list(EPSG_dict),
-            )
-            if crs_epsg is None:
-                return
+        stored_crs = crs_epsg
+        crs_epsg = _crs_authid(stored_crs)
+        if crs_epsg is None:
+            crs_epsg = ask_crs(
+                parent=self, title="Project CRS",
+                message=(f"This project has no valid CRS (stored: '{stored_crs}').\n"
+                         "Coordinates are not changed. Leave empty to open it without CRS."),
+            ) or NO_CRS
         in_dir_name = str(revision_root / rev_name)
         if not os_path.isdir(in_dir_name):
             self.print_terminal(f"Could not open project: revision folder is missing: {in_dir_name}")
@@ -4389,7 +4390,10 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
             caption="Import entities from Gocad ASCII file",
             filter="Gocad ASCII (*.*)",
         )
-        if in_file_name:
+        crs_guard = check_import_crs(self, in_file_name)
+        if not crs_guard:
+            return
+        with crs_guard:
             self.print_terminal("in_file_name: " + in_file_name)
             gocad2vtk(self=self, in_file_name=in_file_name, uid_from_name=False)
             self.prop_legend.update_widget(parent=self)
@@ -4406,7 +4410,8 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
             caption="Import entities from Gocad ASCII files",
             filter="Gocad ASCII (*.*)",
         )
-        if not in_file_names:
+        crs_guard = check_import_crs(self, in_file_names)
+        if not crs_guard:
             return
         # Define import options.
         scenario_default = input_text_dialog(
@@ -4444,35 +4449,36 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
             reject_role=None,
         )
         # Process files.
-        for in_file_name in in_file_names:
-            self.print_terminal("in_file_name: " + in_file_name)
-            # Get x-section name from file.
-            x_section_name = os_path.splitext(os_path.basename(in_file_name))[0]
-            if x_section_name in self.xsect_coll.df["name"].to_list():
-                if append_opt == 0:
-                    return
+        with crs_guard:
+            for in_file_name in in_file_names:
+                self.print_terminal("in_file_name: " + in_file_name)
+                # Get x-section name from file.
+                x_section_name = os_path.splitext(os_path.basename(in_file_name))[0]
+                if x_section_name in self.xsect_coll.df["name"].to_list():
+                    if append_opt == 0:
+                        return
+                    else:
+                        x_section_uid = self.xsect_coll.df.loc[
+                            self.xsect_coll.df["name"] == x_section_name, "uid"
+                        ].values[0]
                 else:
-                    x_section_uid = self.xsect_coll.df.loc[
-                        self.xsect_coll.df["name"] == x_section_name, "uid"
-                    ].values[0]
-            else:
-                append_opt = 0
-                section_dict = deepcopy(self.xsect_coll.entity_dict)
-                section_dict["name"] = x_section_name
-                x_section_uid = self.xsect_coll.add_entity_from_dict(
-                    entity_dict=section_dict
+                    append_opt = 0
+                    section_dict = deepcopy(self.xsect_coll.entity_dict)
+                    section_dict["name"] = x_section_name
+                    x_section_uid = self.xsect_coll.add_entity_from_dict(
+                        entity_dict=section_dict
+                    )
+                gocad2vtk_section(
+                    self=self,
+                    in_file_name=in_file_name,
+                    uid_from_name=False,
+                    x_section_uid=x_section_uid,
+                    scenario_default=scenario_default,
+                    role_default=role_default,
+                    feature_from_name=feature_from_name,
+                    append_opt=append_opt,
                 )
-            gocad2vtk_section(
-                self=self,
-                in_file_name=in_file_name,
-                uid_from_name=False,
-                x_section_uid=x_section_uid,
-                scenario_default=scenario_default,
-                role_default=role_default,
-                feature_from_name=feature_from_name,
-                append_opt=append_opt,
-            )
-            self.prop_legend.update_widget(parent=self)
+                self.prop_legend.update_widget(parent=self)
 
     def import_gocad_boundary(self):
         """Import Gocad ASCII file and update boundary collection."""
@@ -4484,7 +4490,10 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
             caption="Import entities from Gocad ASCII file",
             filter="Gocad ASCII (*.*)",
         )
-        if in_file_name:
+        crs_guard = check_import_crs(self, in_file_name)
+        if not crs_guard:
+            return
+        with crs_guard:
             self.print_terminal("in_file_name: " + in_file_name)
             gocad2vtk_boundary(
                 self=self,
@@ -4527,7 +4536,8 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
                 "VTK files (*.vtu *.vtk *.vtp)"
             ),
         )
-        if not in_file_names:
+        crs_guard = check_import_crs(self, in_file_names)
+        if not crs_guard:
             return
 
         collection_name = input_combo_dialog(
@@ -4539,11 +4549,12 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         if not collection_name:
             return
 
-        xyz2vtk(
-            self=self,
-            in_file_names=in_file_names,
-            collection_name=collection_name,
-        )
+        with crs_guard:
+            xyz2vtk(
+                self=self,
+                in_file_names=in_file_names,
+                collection_name=collection_name,
+            )
 
     def import_tables(self):
         """Import generic tabular files into custom project tables."""
@@ -4808,16 +4819,20 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         ).args
         if args:
             in_file_name, col_names, row_range, index_list, delimiter, origin = args
+            crs_guard = check_import_crs(self, in_file_name)
+            if not crs_guard:
+                return
             self.print_terminal("in_file_name: " + in_file_name)
-            pc2vtk(
-                in_file_name=in_file_name,
-                col_names=col_names,
-                row_range=row_range,
-                usecols=index_list,
-                delimiter=delimiter,
-                self=origin,
-                header_row=0,
-            )
+            with crs_guard:
+                pc2vtk(
+                    in_file_name=in_file_name,
+                    col_names=col_names,
+                    row_range=row_range,
+                    usecols=index_list,
+                    delimiter=delimiter,
+                    self=origin,
+                    header_row=0,
+                )
 
     def import_SHP(self):
         # __________________________________________________________________ UPDATE IN shp2vtk.py OR DUPLICATE THIS TO IMPORT SHP GEOLOGY OR BOUNDARY
@@ -4831,7 +4846,10 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         coll = input_combo_dialog(
             parent=self, title="Collection", label="Assign collection", choice_list=list
         )
-        if in_file_name:
+        crs_guard = check_import_crs(self, in_file_name)
+        if not crs_guard:
+            return
+        with crs_guard:
             self.print_terminal("in_file_name: " + in_file_name)
             shp2vtk(self=self, in_file_name=in_file_name, collection=coll)
 
@@ -4847,7 +4865,10 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
         coll = input_combo_dialog(
             parent=self, title="Collection", label="Assign collection", choice_list=list
         )
-        if in_file_name:
+        crs_guard = check_import_crs(self, in_file_name)
+        if not crs_guard:
+            return
+        with crs_guard:
             self.print_terminal("in_file_name: " + in_file_name)
             dem2vtk(self=self, in_file_name=in_file_name, collection="DEMs and DOMs")
 
@@ -4859,7 +4880,10 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
             caption="Import image from file",
             filter="Images (*.tif *.tiff *.jpg *.jpeg *.png);;All files (*)",
         )
-        if in_file_name:
+        crs_guard = check_import_crs(self, in_file_name)
+        if not crs_guard:
+            return
+        with crs_guard:
             self.print_terminal("in_file_name: " + in_file_name)
             geo_image2vtk(self=self, in_file_name=in_file_name)
 
@@ -4898,20 +4922,22 @@ class ProjectWindow(QMainWindow, Ui_ProjectWindow):
             parent=self, caption="Import well data", filter="XLXS files (*.xlsx)"
         )
 
-        if not paths:
+        crs_guard = check_import_crs(self, paths)
+        if not crs_guard:
             return
 
         imported_paths = []
         skipped_paths = []
 
-        for path in paths:
-            self.print_terminal("in_file_name: " + path)
-            try:
-                well2vtk(self, path=path)
-                imported_paths.append(path)
-            except Exception as exc:
-                skipped_paths.append(path)
-                self.print_terminal(f"Could not import well file '{path}': {exc}")
+        with crs_guard:
+            for path in paths:
+                self.print_terminal("in_file_name: " + path)
+                try:
+                    well2vtk(self, path=path)
+                    imported_paths.append(path)
+                except Exception as exc:
+                    skipped_paths.append(path)
+                    self.print_terminal(f"Could not import well file '{path}': {exc}")
 
         if imported_paths:
             self.prop_legend.update_widget(parent=self)

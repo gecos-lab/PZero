@@ -1450,6 +1450,11 @@ class TetraSolid(vtkUnstructuredGrid):
     def points(self):
         return WrapDataObject(self).Points
 
+    @points.setter
+    def points(self, points_matrix=None):
+        """Sets point coordinates from a Numpy array (sets a completely new point array)"""
+        WrapDataObject(self).Points = points_matrix
+
     @property
     def points_X(self):
         return self.points[:, 0]

@@ -692,7 +692,7 @@ class Ui_ProjectWindow(object):
             QCoreApplication.translate("ProjectWindow", "Transform Project CRS", None)
         )
         self.actionListCRS.setText(
-            QCoreApplication.translate("ProjectWindow", "List CRS", None)
+            QCoreApplication.translate("ProjectWindow", "Show Project CRS", None)
         )
         self.tabWidgetTopLeft.setTabText(
             self.tabWidgetTopLeft.indexOf(self.tabGeology),
